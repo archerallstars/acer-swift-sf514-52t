@@ -106,19 +106,22 @@ static unsigned char repeat_pkts[][EGIS0570_PKTSIZE] =
  *
  * Same-finger re-presses on this pad cluster around 0.43–0.55.
  * Live login misses in a gap were 0.23–0.28; TOO_FAR sits on
- * that cliff so those jumps retry. Do not lower MATCH_THRESHOLD
- * to cover a gap; photograph the skin at enroll instead.
+ * that cliff so those jumps retry. Do not stitch strips to cover
+ * a gap; photograph the skin at enroll instead.
  */
 #define EGIS0570_ENROLL_TOO_SIMILAR 0.50
 #define EGIS0570_ENROLL_TOO_FAR 0.25
 
 /*
- * Clean-room ridge matcher accept point. Live same-finger verifies
- * on this chassis (23 presses, sweet-band gallery aay×9): 11 passed
- * at 0.48; six well-placed presses sat at 0.44–0.47; three bad
- * placements were ≤ 0.33. 0.44 takes that cliff and still rejects
- * 0.18–0.33. Do not drop to 0.40. Do not lower further to chase 5/5.
+ * Clean-room ridge matcher accept point. Host journal on this
+ * chassis (156 verifies, sweet-band gallery aay×9, 2026-10-20
+ * through 2026-11-19): 64/156 (41%) passed at 0.44. Full-coverage
+ * presses (probe_skin ≥ 0.90, mean ≥ 35) were 60/113 (53%) at
+ * 0.44 and 102/113 (90%) at 0.30. 0.30 is the login gate so
+ * well-placed presses in 0.30–0.43 unlock. Full-coverage misses
+ * remaining at 0.30 sit at 0.26–0.29. There is no other-finger
+ * FAR corpus.
  */
-#define EGIS0570_MATCH_THRESHOLD 0.44
+#define EGIS0570_MATCH_THRESHOLD 0.30
 
 #endif

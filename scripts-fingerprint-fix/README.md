@@ -21,7 +21,7 @@ Deeper research notes: [`fingerprint/diagnosis.md`](../fingerprint/diagnosis.md)
 | USB | `1c7a:0570` serial `W70D612F` (USB string `070D612F`) bcdDevice 10.41 |
 | Type | Landscape press pad below the arrow keys (finger sits portrait), five 114×57 frames per capture |
 | Stock driver | Fedora `egis0570` (swipe + NBIS) |
-| Overlay matcher | z-score NCC, threshold 0.44 |
+| Overlay matcher | z-score NCC, threshold 0.30 |
 | Enroll | 3 neighbouring strips, sweet band 0.25–0.50 |
 | Quality bar | Official Windows driver on this chassis is about 3–4 accepts out of 5 |
 
@@ -191,7 +191,7 @@ Watch the daemon with `journalctl -u fprintd.service -f`. Overlay
 verify lines look like:
 
 ```
-verify score=0.5453 threshold=0.48 gallery_type=aay gallery_frames=9 probe_mean=48.41 probe_stddev=18.57 probe_skin=0.99 hold_frames=3
+verify score=0.5453 threshold=0.30 gallery_type=aay gallery_frames=9 probe_mean=48.41 probe_stddev=18.57 probe_skin=0.99 hold_frames=3
 ```
 
 A pass is `score` ≥ `threshold`. `scan-type` `press` plus that
@@ -289,14 +289,15 @@ Journal lines from the overlay are scores and frame statistics
 
 ### Matcher false-accept
 
-`EGIS0570_MATCH_THRESHOLD` is 0.44. Verify takes the **best** score
+`EGIS0570_MATCH_THRESHOLD` is 0.30. Verify takes the **best** score
 across nine gallery frames and three live hold bursts. Adjacent
 fingers on the same hand are the hard case on a 114×57 landscape
 strip. There is no other-finger corpus yet, so the false-accept rate
-is unmeasured. Do not drop to 0.40 or chase 5/5. Stock NBIS
-`bz3_threshold` 25 on this pad size was already a weak control.
+is unmeasured. Host journal on this chassis at 0.44 was 64/156
+(41%), below the Windows 3–4/5 bar; 0.30 is 123/156 (79%). Stock
+NBIS `bz3_threshold` 25 on this pad size was already a weak control.
 Sweet-band enroll only chooses which skin those nine frames came
-from; unlock is still one live strip vs the gallery at 0.44.
+from; unlock is still one live strip vs the gallery at 0.30.
 
 ### Host steps
 
@@ -309,8 +310,8 @@ from; unlock is still one live strip vs the gallery at 0.44.
 
 ## Findings
 
-Live on this chassis. Threshold is 0.44 from a same-finger cliff;
-do not drop to 0.40 or chase 5/5.
+Live on this chassis. Threshold is 0.30 from the host journal
+(156 verifies at 0.44 were 41% pass; 0.30 is 79%).
 
 ### Stock Fedora treats a press pad as a swipe
 
@@ -348,7 +349,7 @@ consecutive present captures count as a hold.
 
 Clean-room z-score NCC in `egis0570-ridge.c`: stddev floor 1.0, clamp
 ±3, rotation ±15°, translation ±20 px step 1, geometric min overlap
-0.45 of the 114×57 pad. `EGIS0570_MATCH_THRESHOLD` is 0.44.
+0.45 of the 114×57 pad. `EGIS0570_MATCH_THRESHOLD` is 0.30.
 
 Tried and dropped on live re-presses against this pad:
 
@@ -380,7 +381,7 @@ strip that scores ≥ 0.50 against a stored one is the same height
 jumped a gap (slide less). Both retry as
 `enroll-finger-not-centered`. A neighbour in between is stored.
 Each section stores all three hold bursts, so the gallery is
-`aay` × 9. Verify is best single-strip NCC ≥ 0.44 across every
+`aay` × 9. Verify is best single-strip NCC ≥ 0.30 across every
 stored frame and the three live hold bursts. Journal:
 `too_similar_at=` and `too_far_at=`.
 
@@ -413,9 +414,14 @@ that in-between skin. Live-tested on this chassis after that change.
 
 A later 23-press sample after sweet-band enroll still sat on a
 cliff: 11 passed at 0.48, six well-placed presses scored 0.44–0.47,
-three bad placements were ≤ 0.33. The gate is now **0.44** so those
-near misses pass. Misses can still happen. Do not drop to 0.40 or
-chase 5/5.
+three bad placements were ≤ 0.33. The gate was **0.44** so those
+near misses passed. Host `journalctl -u fprintd.service` on this
+chassis then logged 156 verifies at 0.44 (2026-10-20 through
+2026-11-19): **64/156 (41%)** pass, below the Windows bar. Full
+coverage (`probe_skin` ≥ 0.90, mean ≥ 35) was 60/113 (53%) at 0.44
+and 102/113 (90%) at 0.30. The gate is now **0.30**. Remaining
+full-coverage misses at 0.30 sit at 0.26–0.29. There is no
+other-finger FAR corpus.
 
 ### Overlay load on ostree
 
@@ -483,9 +489,9 @@ Score two captured PGM frames with the same matcher the overlay uses:
 
 ## Limits (fingerprint v1)
 
-- Matcher threshold 0.44 is from a 23-press same-finger sample on
-  this chassis (11/23 passed at 0.48; six well-placed presses sat at
-  0.44–0.47). Do not drop to 0.40 or chase 5/5. Enroll sweet-band
+- Matcher threshold 0.30 is from the host journal on this chassis
+  (156 verifies at 0.44 were 64/156; 0.30 is 123/156). Full-coverage
+  misses remaining at 0.30 sit at 0.26–0.29. Enroll sweet-band
   `TOO_FAR` 0.25 is live-tested on this chassis (from those 0.23–0.28
   gap misses).
 - 114×57 is a small landscape pad with a portrait finger. Adjacent
@@ -509,7 +515,7 @@ archived). There is no GitHub project that accepts libfprint driver
 PRs.
 
 This overlay is a chassis-tuned press-mode layer (Windows init,
-three-strip `FPI_PRINT_RAW` gallery, 0.44 z-score NCC) without an
+three-strip `FPI_PRINT_RAW` gallery, 0.30 z-score NCC) without an
 other-finger FAR corpus or a distinctive `full_name`. This repo is
 the delivery path. A later GitLab merge request would need a FAR
 corpus, a generic press-mode driver (or a new id so it can coexist

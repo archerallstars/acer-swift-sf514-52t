@@ -14,8 +14,9 @@ layering: root `AGENTS.md`. Chassis index: root `README.md`.
   `LD_LIBRARY_PATH=/var/usrlocal/lib64`.
 - Copy anything into ostree `/usr`.
 - Lower `EGIS0570_MATCH_THRESHOLD` in `fingerprint/overlay/egis0570.h`
-  below 0.44 to chase 5/5 or one unlock. 0.44 is the live same-finger
-  cliff on this chassis. Do not drop to 0.40.
+  below 0.30 without a new same-finger journal tally. 0.30 is the
+  live verify gate on this chassis (host journal 123/156 at 0.30
+  vs 64/156 at 0.44). Do not stitch sections to chase 5/5.
 - Delete `/var/lib/fprint/` from `uninstall.sh`.
 - Touch `scripts-audio-fix/`, `ucm2/`, or the ALSA systemd units.
 - Turn this driver back into `FpImageDevice`. Image-device enroll
@@ -35,8 +36,8 @@ layering: root `AGENTS.md`. Chassis index: root `README.md`.
   lights up). Do not bring back a bright-pixel mask: it dropped
   full-coverage re-press scores from ~0.65 to ~0.36.
 - Official Windows driver on this chassis is about 3–4 accepts out
-  of 5. That is the quality bar. MATCH_THRESHOLD is 0.44. Do not
-  drop to 0.40 to chase 5/5.
+  of 5. That is the quality bar. MATCH_THRESHOLD is 0.30. Host
+  journal at 0.44 was 64/156 (41%), below that bar.
 - Bulk OUT `0x04`, bulk IN `0x83`, 32512-byte captures = five 114×57
   frames. Protocol: `fingerprint/protocol.md`.
 
@@ -45,17 +46,18 @@ layering: root `AGENTS.md`. Chassis index: root `README.md`.
 - Driver sources live in `fingerprint/overlay/`. Build with
   `fingerprint/build-overlay.sh` (libfprint 1.94.10, `-Ddrivers=egis0570`).
 - Matcher is clean-room contrast-normalize plus NCC in
-  `egis0570-ridge.c` (translation ±20 px). Verify takes the best
-  score across the three hold bursts and every stored enroll strip.
-  Enroll is three sections in a consecutive sweet band (nail /
-  neighbour / neighbour). A section that scores ≥ 0.50 against an
-  already stored strip is too similar (slide more). A section that
-  scores ≤ 0.25 against every stored strip jumped a gap (slide
-  less). Both retry `FP_DEVICE_RETRY_CENTER_FINGER`. Verify stays
-  best single-strip NCC ≥ 0.44; do not stitch sections or lower
-  MATCH_THRESHOLD to cover a gap. Each section stores every hold
-  burst. Do not bring back the mean≥28 / skin≥0.55 enroll gate. No
-  vendor engine unless Phase 4 on a live corpus fails.
+  `egis0570-ridge.c` (rotation ±15° step 5°, translation ±20 px).
+  Verify takes the best score across the three hold bursts and
+  every stored enroll strip. Enroll is three sections in a
+  consecutive sweet band (nail / neighbour / neighbour). A section
+  that scores ≥ 0.50 against an already stored strip is too similar
+  (slide more). A section that scores ≤ 0.25 against every stored
+  strip jumped a gap (slide less). Both retry
+  `FP_DEVICE_RETRY_CENTER_FINGER`. Verify stays best single-strip
+  NCC ≥ 0.30; do not stitch sections to cover a gap. Each section
+  stores every hold burst. Do not bring back the mean≥28 / skin≥0.55
+  enroll gate. No vendor engine unless Phase 4 on a live corpus
+  fails.
 - `systemd/sf514-egis0570.conf` must keep `LD_LIBRARY_PATH` on
   `/var/usrlocal/lib64` so it works when `/usr/local` is not a symlink.
 - Overlay files always go under `/var/usrlocal` and `/etc`, never
