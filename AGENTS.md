@@ -5,7 +5,7 @@ SF514-52T. It holds every device fix that is not yet presented or
 merged upstream (kernel, alsa-ucm-conf, libfprint, firmware, and so
 on). User docs: root `README.md` (chassis and index),
 `scripts-audio-fix/README.md`, `scripts-fingerprint-fix/README.md`,
-`scripts-igpu-fix/README.md`.
+`scripts-igpu-fix/README.md`, `scripts-bios-fix/README.md`.
 This file is what to do when changing the tree.
 
 Fixes **layer on the base system**. The base may be a mutable root or
@@ -21,6 +21,7 @@ an ostree/immutable image. One installer must work on both.
 | `scripts-fingerprint-fix/` | Fingerprint (EgisTec 1c7a:0570). Load-bearing: `scripts-fingerprint-fix/AGENTS.md` |
 | `fingerprint/`, `udev/` | Fingerprint overlay sources and the capture-tool udev rule |
 | `scripts-igpu-fix/` | iGPU (i915 `enable_dc=0`). Load-bearing: `scripts-igpu-fix/AGENTS.md` |
+| `scripts-bios-fix/` | BIOS Setup access (Insyde F2 hang on Limine and systemd-boot). Restore/verify only; no payload. Load-bearing: `scripts-bios-fix/AGENTS.md` |
 
 Do not revive a generic `scripts/` directory. Do not put a second
 subsystem's files inside `scripts-audio-fix/`.
@@ -41,7 +42,8 @@ their `_files/` trees **out of git**. They are local research only
 - Each fix ships `install.sh`, `uninstall.sh`, and `verify.sh`.
   `uninstall.sh` must reverse that fix only: stop, disable, and delete
   **its** units and files. Leave other `scripts-<area>-fix` layers
-  installed.
+  installed. `scripts-bios-fix` is the exception: restore and verify
+  only, because it installs no persistent payload.
 - Installers run as root **on the host**. If started inside distrobox
   they re-exec via `distrobox-host-exec`.
 - Do not run a fix's `sudo ./scripts-<area>-fix/install.sh` unless the
@@ -72,8 +74,8 @@ local file I/O through a queue.
 ## Coding defaults
 
 - Change only the `scripts-<area>-fix` (and payload) the task names.
-  An audio task does not edit fingerprint or iGPU files, and the
-  reverse.
+  An audio task does not edit fingerprint, iGPU, or BIOS-fix files,
+  and the reverse.
 - After a fix's payload or mixer/udev change, say what the user should
   run (`verify.sh` and the relevant hardware test). Do not claim the
   device is fixed without those checks.

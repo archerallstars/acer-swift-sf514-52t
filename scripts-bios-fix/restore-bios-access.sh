@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Interactive recovery for the Acer Insyde F2 BIOS Setup hang caused
-# by Limine EFI entries in NVRAM. Lists NVRAM boot entries, highlights
-# Limine entries only, and deletes the selected entry after explicit
-# per-entry confirmation. Other bootloaders (Fedora GRUB2,
-# GRUB, etc.) are never touched. Never deletes without a typed "yes".
+# by hang-risk Linux EFI entries in NVRAM (Limine and systemd-boot).
+# Lists NVRAM boot entries, highlights hang-risk entries only, and
+# deletes the selected entry after explicit per-entry confirmation.
+# Fedora GRUB2 + shim, GRUB, and Windows Boot Manager are never
+# touched. Never deletes without a typed "yes".
 #
 # Run on the host, as root. From distrobox the script re-execs with
 # distrobox-host-exec sudo.
@@ -14,23 +15,62 @@ set -euo pipefail
 # CONFIGURATION
 # =============================================================================
 
-# --- Tools ---
-efibootmgr_executable_name="efibootmgr"
+# Upgraded for elementary-coder: hang-risk matching covers Limine and
+# systemd-boot (Omarchy Boot / Linux Boot Manager); protected
+# Fedora/GRUB/Windows entries are never offered. Structure taken from
+# the previous Limine-only script.
 
-# --- Limine entry name fragments (case-insensitive match against efibootmgr labels) ---
-# Only Limine entries are offered for deletion. Fedora GRUB2,
-# GRUB, and other bootloaders are left alone.
-limine_entry_name_fragments=("limine")
-windows_entry_name_fragment="Windows Boot Manager"
+# --- Tools ---
+# Verbose listing is required so path fragments (File(\EFI\...)) can
+# match even when the NVRAM label is generic.
+efibootmgr_executable_name="efibootmgr"
+efibootmgr_verbose_flag="-v"
+
+# --- Hang-risk NVRAM entries (case-insensitive match on the full
+#     efibootmgr -v line: label plus File() path) ---
+# Limine is live-tested on this chassis. systemd-boot is the same
+# firmware class (Omarchy 4.6 writes \EFI\systemd\systemd-bootx64.efi
+# with label "Omarchy Boot"; other distros use "Linux Boot Manager").
+hang_risk_entry_name_fragments=(
+	"limine"
+	"systemd-boot"
+	"linux boot manager"
+	"omarchy boot"
+	"omarchy"
+)
+hang_risk_loader_path_fragments=(
+	'\EFI\limine\limine_x64.efi'
+	'limine_x64.efi'
+	'\EFI\systemd\systemd-bootx64.efi'
+	'systemd-bootx64.efi'
+	'\EFI\Linux\'
+)
+
+# --- Protected entries: never offer these for deletion, even if a
+#     hang-risk fragment also matches ---
+protected_entry_name_fragments=(
+	"windows boot manager"
+	"fedora"
+	"grub"
+)
+protected_loader_path_fragments=(
+	'\EFI\Microsoft\'
+	'\EFI\fedora\'
+	'grubx64.efi'
+	'shimx64.efi'
+	'bootmgfw.efi'
+)
 
 # --- Confirmation prompt ---
 confirmation_required_text="yes"
 
-# --- Post-recovery instructions (printed after a successful delete) ---
-bootloader_label_for_recreate="Limine"
+# --- Post-recovery recreate (this chassis: NVMe ESP partition 1) ---
 bootloader_esp_disk="/dev/nvme0n1"
 bootloader_esp_partition="1"
-bootloader_esp_loader='\EFI\limine\limine_x64.efi'
+limine_bootloader_label="Limine"
+limine_esp_loader='\EFI\limine\limine_x64.efi'
+systemd_boot_bootloader_label="Omarchy Boot"
+systemd_boot_esp_loader='\EFI\systemd\systemd-bootx64.efi'
 
 # --- Log prefix ---
 restore_log_name="sf514-bios-restore"
@@ -55,14 +95,14 @@ log_info() {
 # ENTRY POINT
 # =============================================================================
 
-# List NVRAM entries, prompt for deletion of Limine entries,
-# and print post-recovery BIOS Setup steps. Exits 0 on success.
+# List NVRAM entries, prompt for deletion of hang-risk entries, and
+# print post-recovery BIOS Setup steps. Exits 0 on success.
 main() {
 	require_root
 	path_reexec_on_host_if_container "$@"
 	host_require_efibootmgr
 	entries_list_all
-	entries_prompt_delete_limine
+	entries_prompt_delete_hang_risk
 	instructions_print_post_recovery
 }
 
@@ -107,79 +147,93 @@ host_require_efibootmgr() {
 }
 
 # =============================================================================
-# ENTRY LISTING AND DELETION
+# ENTRY MATCHING
 # =============================================================================
 
-# Print all NVRAM boot entries with their Boot#### numbers and labels.
-entries_list_all() {
-	log_info "current NVRAM boot entries:"
-	log_info "----"
-	"${efibootmgr_executable_name}" || true
-	log_info "----"
-}
-
-# Prompt the user to delete each Limine entry. Asks for a typed
-# "yes" before each efibootmgr --delete-bootnum call. Never deletes
-# without confirmation. Never touches other bootloaders (Fedora
-# GRUB2, systemd-boot) or the Windows Boot Manager entry.
-entries_prompt_delete_limine() {
-	local entry_line
-	local entry_boot_number
-	local entry_label
-	local matched_fragment
+# Return 0 when entry_line contains any of the remaining arguments as
+# a fixed, case-insensitive substring. Inputs: entry_line, then one or
+# more fragments. Used by the protected and hang-risk matchers.
+entry_line_contains_any_fragment() {
+	local entry_line="$1"
 	local current_fragment
-	local deletion_count=0
-
-	# Iterate over Boot#### lines and offer to delete Limine entries.
-	while IFS= read -r entry_line; do
-		if [[ "${entry_line}" =~ ^Boot([0-9A-Fa-f]{4}) ]]; then
-			entry_boot_number="${BASH_REMATCH[1]}"
-			# Extract the label after the optional active marker.
-			entry_label="${entry_line#Boot${entry_boot_number}}"
-			entry_label="${entry_label#\*}"
-			matched_fragment=""
-			for current_fragment in "${limine_entry_name_fragments[@]}"; do
-				if echo "${entry_label}" | grep -qi "${current_fragment}"; then
-					# Found a Limine-related fragment in this entry label.
-					matched_fragment="${current_fragment}"
-					break
-				else
-					# This fragment did not match; try the next one.
-					:
-				fi
-			done
-			if [[ -n "${matched_fragment}" ]]; then
-				# Limine entry found; offer to delete it.
-				entry_offer_delete "${entry_boot_number}" "${entry_label}"
-				deletion_count=$((deletion_count + 1))
-			else
-				# Not a Limine entry; leave it alone.
-				:
-			fi
+	shift
+	for current_fragment in "$@"; do
+		if echo "${entry_line}" | grep -qiF "${current_fragment}"; then
+			return 0  # this fragment matched the NVRAM line
 		else
-			# Not a Boot#### line; skip.
+			# This fragment did not match; try the next one.
 			:
 		fi
-	done < <("${efibootmgr_executable_name}" 2>/dev/null || true)
+	done
+	return 1  # none of the fragments matched
+}
 
-	if [[ "${deletion_count}" -eq 0 ]]; then
-		# No Limine entries found; nothing to delete.
-		log_info "no Limine EFI entries found in NVRAM. Nothing to delete."
+# Return 0 when this efibootmgr -v line is Windows, Fedora, GRUB, or
+# shim. Those entries do not hang F2 on this chassis and must never
+# be deleted. Inputs: entry_line (full Boot#### verbose line).
+entry_line_is_protected() {
+	local entry_line="$1"
+	if entry_line_contains_any_fragment \
+		"${entry_line}" \
+		"${protected_entry_name_fragments[@]}"; then
+		return 0  # protected by label
 	else
-		# At least one Limine entry was offered for deletion.
-		log_info "processed ${deletion_count} Limine entry/entries."
+		if entry_line_contains_any_fragment \
+			"${entry_line}" \
+			"${protected_loader_path_fragments[@]}"; then
+			return 0  # protected by loader path
+		else
+			return 1  # not a protected entry
+		fi
 	fi
 }
 
+# Return 0 when this efibootmgr -v line is a hang-risk Limine or
+# systemd-boot entry and is not protected. Inputs: entry_line.
+entry_line_is_hang_risk() {
+	local entry_line="$1"
+	if entry_line_is_protected "${entry_line}"; then
+		return 1  # protected entries are never offered for deletion
+	else
+		if entry_line_contains_any_fragment \
+			"${entry_line}" \
+			"${hang_risk_entry_name_fragments[@]}"; then
+			return 0  # hang-risk label (Limine / Omarchy Boot / Linux Boot Manager)
+		else
+			if entry_line_contains_any_fragment \
+				"${entry_line}" \
+				"${hang_risk_loader_path_fragments[@]}"; then
+				return 0  # hang-risk loader path
+			else
+				return 1  # neither label nor path is hang-risk
+			fi
+		fi
+	fi
+}
+
+# =============================================================================
+# ENTRY LISTING AND DELETION
+# =============================================================================
+
+# Print all NVRAM boot entries with their Boot#### numbers, labels,
+# and File() paths (verbose).
+entries_list_all() {
+	log_info "current NVRAM boot entries:"
+	log_info "----"
+	"${efibootmgr_executable_name}" "${efibootmgr_verbose_flag}" || true
+	log_info "----"
+}
+
 # Offer to delete one NVRAM entry. Asks for typed confirmation.
-# Inputs: entry_boot_number (4 hex digits), entry_label (human text).
+# Inputs: entry_boot_number (4 hex digits), entry_line (full verbose
+# Boot#### line shown to the user).
 entry_offer_delete() {
 	local entry_boot_number="$1"
-	local entry_label="$2"
+	local entry_line="$2"
 	local confirmation_input
 
 	log_info "----"
-	log_info "candidate: Boot${entry_boot_number}  ${entry_label}"
+	log_info "candidate: ${entry_line}"
 	log_info "deleting this entry restores F2 BIOS Setup access on Acer Insyde firmware."
 	printf "type '%s' to delete Boot%s, anything else to skip: " "${confirmation_required_text}" "${entry_boot_number}"
 	read -r confirmation_input
@@ -199,26 +253,72 @@ entry_offer_delete() {
 	fi
 }
 
+# Prompt the user to delete each hang-risk entry. Asks for a typed
+# "yes" before each efibootmgr --delete-bootnum call. Never deletes
+# without confirmation. Never touches Fedora, GRUB, shim, or the
+# Windows Boot Manager entry.
+entries_prompt_delete_hang_risk() {
+	local entry_line
+	local entry_boot_number
+	local deletion_count=0
+
+	# Iterate over Boot#### lines and offer hang-risk entries only.
+	while IFS= read -r entry_line; do
+		if [[ "${entry_line}" =~ ^Boot([0-9A-Fa-f]{4}) ]]; then
+			entry_boot_number="${BASH_REMATCH[1]}"
+			if entry_line_is_hang_risk "${entry_line}"; then
+				# Hang-risk entry found; offer to delete it.
+				entry_offer_delete "${entry_boot_number}" "${entry_line}"
+				deletion_count=$((deletion_count + 1))
+			else
+				# Protected or unrelated entry; leave it alone.
+				:
+			fi
+		else
+			# Not a Boot#### line; skip.
+			:
+		fi
+	done < <("${efibootmgr_executable_name}" "${efibootmgr_verbose_flag}" 2>/dev/null || true)
+
+	if [[ "${deletion_count}" -eq 0 ]]; then
+		# No hang-risk entries found; nothing to delete.
+		log_info "no hang-risk EFI entries (Limine or systemd-boot) found in NVRAM. Nothing to delete."
+	else
+		# At least one hang-risk entry was offered for deletion.
+		log_info "processed ${deletion_count} hang-risk entry/entries."
+	fi
+}
+
 # =============================================================================
 # POST-RECOVERY INSTRUCTIONS
 # =============================================================================
 
 # Print the BIOS Setup steps to run after F2 works again, and the
-# efibootmgr command to re-create the bootloader entry.
+# efibootmgr commands to re-create Limine or Omarchy 4.6 systemd-boot.
 instructions_print_post_recovery() {
 	log_info "===="
 	log_info "post-recovery steps (run these after F2 enters BIOS Setup again):"
 	log_info "  1. set a supervisor password (required to unlock Secure Boot options on Acer)"
-	log_info "  2. enable Secure Boot"
-	log_info "  3. 'Select an UEFI file as trusted for executing' -> ${bootloader_esp_loader}"
-	log_info "  4. disable Secure Boot again (if you do not want it)"
-	log_info "  5. re-add the bootloader entry:"
-	log_info "     sudo efibootmgr --create \\"
-	log_info "       --disk ${bootloader_esp_disk} --part ${bootloader_esp_partition} \\"
-	log_info "       --label '${bootloader_label_for_recreate}' \\"
-	log_info "       --loader '${bootloader_esp_loader}'"
+	log_info "  2. enable Secure Boot (the trusted-file menu is greyed out while it is off)"
+	log_info "  3. 'Select an UEFI file as trusted for executing' on the loader only:"
+	log_info "       Limine:        ${limine_esp_loader}"
+	log_info "       systemd-boot:  ${systemd_boot_esp_loader}"
+	log_info "     do not trust a file under EFI\\Linux\\ (UKIs change on every kernel rebuild)"
+	log_info "  4. set Secure Boot: Disabled again (Omarchy 4.6 daily boot is unsigned UKIs)"
+	log_info "  5. re-add the bootloader entry for the loader you use:"
+	log_info "     Limine:"
+	log_info "       sudo efibootmgr --create \\"
+	log_info "         --disk ${bootloader_esp_disk} --part ${bootloader_esp_partition} \\"
+	log_info "         --label '${limine_bootloader_label}' \\"
+	log_info "         --loader '${limine_esp_loader}'"
+	log_info "     Omarchy 4.6 systemd-boot:"
+	log_info "       sudo efibootmgr --create \\"
+	log_info "         --disk ${bootloader_esp_disk} --part ${bootloader_esp_partition} \\"
+	log_info "         --label '${systemd_boot_bootloader_label}' \\"
+	log_info "         --loader '${systemd_boot_esp_loader}'"
 	log_info "===="
-	log_info "tip: press 'S' in the Limine menu to enter Firmware Setup without F2."
+	log_info "tip: Limine menu key S, or systemd-boot 'Reboot into firmware', may reach Setup without F2."
+	log_info "systemd-boot's firmware reboot also hung on Acer Swift Go SFG16-72; treat it as a try-first."
 }
 
 # =============================================================================

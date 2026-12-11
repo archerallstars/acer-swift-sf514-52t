@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Check NVRAM boot-entry status on this Acer Insyde laptop and warn
-# when the F2 BIOS Setup hang risk is present (Limine entries).
-# Also checks whether the Windows Boot Manager entry is intact
-# (recommended on Acer). Needs no root. Pass nothing.
+# when the F2 BIOS Setup hang risk is present (Limine or
+# systemd-boot entries). Also checks whether the Windows Boot
+# Manager entry is intact (recommended on Acer). Needs no root.
+# Pass nothing.
 
 set -euo pipefail
 
@@ -10,21 +11,55 @@ set -euo pipefail
 # CONFIGURATION
 # =============================================================================
 
+# Upgraded for elementary-coder: hang-risk matching covers Limine and
+# systemd-boot (Omarchy Boot / Linux Boot Manager); Fedora/GRUB/Windows
+# are ignored. Structure taken from the previous Limine-only script.
+
 # --- Tools ---
+# Verbose listing is required so path fragments (File(\EFI\...)) can
+# match even when the NVRAM label is generic.
 efibootmgr_executable_name="efibootmgr"
+efibootmgr_verbose_flag="-v"
 
-# --- Limine entry name fragments (case-insensitive match against efibootmgr labels) ---
-# Only Limine entries trigger the F2 hang risk warning. Fedora
-# GRUB2, systemd-boot, and other bootloaders are ignored.
-limine_entry_name_fragments=("limine")
+# --- Hang-risk NVRAM entries (case-insensitive match on the full
+#     efibootmgr -v line: label plus File() path) ---
+hang_risk_entry_name_fragments=(
+	"limine"
+	"systemd-boot"
+	"linux boot manager"
+	"omarchy boot"
+	"omarchy"
+)
+hang_risk_loader_path_fragments=(
+	'\EFI\limine\limine_x64.efi'
+	'limine_x64.efi'
+	'\EFI\systemd\systemd-bootx64.efi'
+	'systemd-bootx64.efi'
+	'\EFI\Linux\'
+)
+
+# --- Protected entries: never counted as hang-risk ---
+protected_entry_name_fragments=(
+	"windows boot manager"
+	"fedora"
+	"grub"
+)
+protected_loader_path_fragments=(
+	'\EFI\Microsoft\'
+	'\EFI\fedora\'
+	'grubx64.efi'
+	'shimx64.efi'
+	'bootmgfw.efi'
+)
+
+# --- Windows Boot Manager (NVRAM label and ESP file) ---
 windows_entry_name_fragment="Windows Boot Manager"
-
-# --- Windows Boot Manager path on the ESP ---
 windows_boot_manager_relative_path="EFI/Microsoft/Boot/bootmgfw.efi"
 esp_candidate_mount_points=("/boot" "/boot/efi" "/efi")
 
-# --- Limine escape hatch reminder ---
+# --- In-menu Firmware Setup reminders ---
 limine_firmware_setup_key="S"
+systemd_boot_firmware_setup_label="Reboot into firmware"
 
 # --- Log prefix ---
 verify_log_name="sf514-bios-verify"
@@ -37,7 +72,7 @@ check_pass_count=0
 check_fail_count=0
 check_skip_count=0
 efibootmgr_output_text=""
-limine_entry_count=0
+hang_risk_entry_count=0
 windows_entry_present=0
 
 # Print an error line to stderr.
@@ -56,15 +91,15 @@ log_info() {
 # ENTRY POINT
 # =============================================================================
 
-# Run NVRAM entry checks and print the Limine escape-hatch reminder.
+# Run NVRAM entry checks and print the Firmware Setup reminders.
 # Exits 0 when no F2-hang risk is present, 1 otherwise.
 main() {
 	path_reexec_on_host_if_container "$@"
 	host_read_efibootmgr_output
-	check_limine_entries_present
+	check_hang_risk_entries_present
 	check_windows_boot_manager_entry_present
 	check_windows_boot_manager_file_present
-	report_limine_escape_hatch
+	report_firmware_setup_escape_hatch
 	report_summarize
 }
 
@@ -96,9 +131,13 @@ report_skip() {
 	log_info "SKIP  ${check_name}: ${check_detail}"
 }
 
-# Print the Limine Firmware Setup escape-hatch reminder (always shown).
-report_limine_escape_hatch() {
+# Print Firmware Setup escape-hatch reminders for both loaders
+# (always shown). systemd-boot's reboot also hung on Swift Go
+# SFG16-72, so it is a try-first, not a guarantee.
+report_firmware_setup_escape_hatch() {
 	log_info "INFO  limine-escape-hatch: press '${limine_firmware_setup_key}' in the Limine menu to enter Firmware Setup"
+	log_info "INFO  systemd-boot-escape-hatch: '${systemd_boot_firmware_setup_label}' in the systemd-boot menu (may also hang on Acer Insyde)"
+	log_info "INFO  whitelist-note: a hang-risk entry still present after a firmware whitelist is reported as FAIL; F2 working is the real check"
 }
 
 # Print totals and exit 1 when any required check failed.
@@ -131,60 +170,109 @@ path_reexec_on_host_if_container() {
 }
 
 # =============================================================================
+# ENTRY MATCHING
+# =============================================================================
+
+# Return 0 when entry_line contains any of the remaining arguments as
+# a fixed, case-insensitive substring. Inputs: entry_line, then one or
+# more fragments. Used by the protected and hang-risk matchers.
+entry_line_contains_any_fragment() {
+	local entry_line="$1"
+	local current_fragment
+	shift
+	for current_fragment in "$@"; do
+		if echo "${entry_line}" | grep -qiF "${current_fragment}"; then
+			return 0  # this fragment matched the NVRAM line
+		else
+			# This fragment did not match; try the next one.
+			:
+		fi
+	done
+	return 1  # none of the fragments matched
+}
+
+# Return 0 when this efibootmgr -v line is Windows, Fedora, GRUB, or
+# shim. Those entries do not hang F2 on this chassis. Inputs:
+# entry_line (full Boot#### verbose line).
+entry_line_is_protected() {
+	local entry_line="$1"
+	if entry_line_contains_any_fragment \
+		"${entry_line}" \
+		"${protected_entry_name_fragments[@]}"; then
+		return 0  # protected by label
+	else
+		if entry_line_contains_any_fragment \
+			"${entry_line}" \
+			"${protected_loader_path_fragments[@]}"; then
+			return 0  # protected by loader path
+		else
+			return 1  # not a protected entry
+		fi
+	fi
+}
+
+# Return 0 when this efibootmgr -v line is a hang-risk Limine or
+# systemd-boot entry and is not protected. Inputs: entry_line.
+entry_line_is_hang_risk() {
+	local entry_line="$1"
+	if entry_line_is_protected "${entry_line}"; then
+		return 1  # protected entries are never counted as hang-risk
+	else
+		if entry_line_contains_any_fragment \
+			"${entry_line}" \
+			"${hang_risk_entry_name_fragments[@]}"; then
+			return 0  # hang-risk label
+		else
+			if entry_line_contains_any_fragment \
+				"${entry_line}" \
+				"${hang_risk_loader_path_fragments[@]}"; then
+				return 0  # hang-risk loader path
+			else
+				return 1  # neither label nor path is hang-risk
+			fi
+		fi
+	fi
+}
+
+# =============================================================================
 # NVRAM CHECKS
 # =============================================================================
 
-# Read efibootmgr output into a global. Skips checks when the tool
-# is missing or unreadable.
+# Read verbose efibootmgr output into a global. Skips checks when the
+# tool is missing or unreadable.
 host_read_efibootmgr_output() {
 	if command -v "${efibootmgr_executable_name}" >/dev/null 2>&1; then
-		# efibootmgr is available; capture its output for later checks.
-		efibootmgr_output_text="$("${efibootmgr_executable_name}" 2>/dev/null || true)"
+		# efibootmgr is available; capture verbose output for later checks.
+		efibootmgr_output_text="$("${efibootmgr_executable_name}" "${efibootmgr_verbose_flag}" 2>/dev/null || true)"
 	else
 		# efibootmgr is not on PATH; leave the output empty.
 		efibootmgr_output_text=""
 	fi
 }
 
-# Count Limine boot entries in NVRAM. A non-zero count means the
-# F2 hang risk is present on Acer Insyde firmware. Other bootloaders
-# (Fedora GRUB2, systemd-boot) are ignored.
-check_limine_entries_present() {
+# Count hang-risk boot entries in NVRAM. A non-zero count means the
+# F2 hang risk is present on Acer Insyde firmware. Fedora GRUB2 +
+# shim and Windows Boot Manager are ignored.
+check_hang_risk_entries_present() {
 	if [[ -z "${efibootmgr_output_text}" ]]; then
 		# No efibootmgr output; cannot evaluate NVRAM entries.
-		report_skip "limine-entries" "efibootmgr not available or unreadable"
+		report_skip "hang-risk-entries" "efibootmgr not available or unreadable"
 		return 0  # skipped, not a fail
 	fi
 
 	local entry_line
-	local entry_label
-	local matched_fragment
-	local current_fragment
-	limine_entry_count=0
+	hang_risk_entry_count=0
 
-	# Iterate over Boot#### lines and match against Limine fragments.
+	# Iterate over Boot#### lines and match hang-risk Limine /
+	# systemd-boot entries only.
 	while IFS= read -r entry_line; do
 		if [[ "${entry_line}" =~ ^Boot[0-9A-Fa-f]{4} ]]; then
-			# Extract the label after the optional active marker.
-			entry_label="${entry_line#Boot????*}"
-			entry_label="${entry_label#\*}"
-			matched_fragment=""
-			for current_fragment in "${limine_entry_name_fragments[@]}"; do
-				if echo "${entry_label}" | grep -qi "${current_fragment}"; then
-					# Found a Limine-related fragment in this entry label.
-					matched_fragment="${current_fragment}"
-					break
-				else
-					# This fragment did not match; try the next one.
-					:
-				fi
-			done
-			if [[ -n "${matched_fragment}" ]]; then
-				# This entry is a Limine bootloader entry.
-				limine_entry_count=$((limine_entry_count + 1))
-				log_info "INFO  limine-entry: ${entry_line}"
+			if entry_line_is_hang_risk "${entry_line}"; then
+				# This entry is a hang-risk bootloader entry.
+				hang_risk_entry_count=$((hang_risk_entry_count + 1))
+				log_info "INFO  hang-risk-entry: ${entry_line}"
 			else
-				# Not a Limine entry; skip silently.
+				# Protected or unrelated entry; skip silently.
 				:
 			fi
 		else
@@ -193,13 +281,13 @@ check_limine_entries_present() {
 		fi
 	done <<< "${efibootmgr_output_text}"
 
-	if [[ "${limine_entry_count}" -gt 0 ]]; then
-		# Limine EFI entries exist: F2 hang risk is present on Acer Insyde.
-		report_fail "limine-entries" "${limine_entry_count} Limine EFI entry/entries in NVRAM (F2 hang risk on Acer Insyde)"
+	if [[ "${hang_risk_entry_count}" -gt 0 ]]; then
+		# Hang-risk EFI entries exist: F2 hang risk is present on Acer Insyde.
+		report_fail "hang-risk-entries" "${hang_risk_entry_count} Limine/systemd-boot EFI entry/entries in NVRAM (F2 hang risk on Acer Insyde)"
 		return 0
 	else
-		# No Limine entries found: F2 hang risk is not present.
-		report_pass "limine-entries" "no Limine EFI entries in NVRAM"
+		# No hang-risk entries found: F2 hang risk is not present.
+		report_pass "hang-risk-entries" "no Limine or systemd-boot EFI entries in NVRAM"
 		return 0
 	fi
 }
