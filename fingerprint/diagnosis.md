@@ -90,3 +90,59 @@ uses that init. Rebuild the overlay `.so` and reinstall before enroll.
 chassis (156 verifies at 0.44 were 64/156 pass; 0.30 is 123/156).
 An other-finger corpus from the capture tool (`--label finger` vs
 another finger) is still missing.
+
+## Dec 10 2026 quality collapse (Phase 0 forensics)
+
+Host journal `journalctl -u fprintd.service`:
+
+| Era | Pass @ 0.30 | probe_stddev |
+| --- | --- | --- |
+| Nov 19 – Dec 7 | 59/100 (59%) | ~20, never ≥ 40 |
+| Dec 10 – Dec 12 | **0/39** | **~55**, 26/39 ≥ 40 |
+
+Last good: Dec 7 23:22 `score=0.3737`. Overlay still loaded
+(`probe_skin=` present), threshold still 0.30, gallery still `aay`×9.
+No package/kernel/USB/udev change at the cutover.
+
+Capture forensics 2026-12-12 (`fingerprint/captures-dec/`, re-test
+`empty-v2` / `finger-v2` after the operator learned the empty-vs-press
+prompts; earlier `empty-dec` was a mixed-up first run and is not the
+authority):
+
+| Capture | mean | sd | zeros | sat | vs Oct |
+| --- | --- | --- | --- | --- | --- |
+| Oct empty | 153.3 | 20.1 | 0 | 0 | baseline |
+| Oct finger | 211.5 | 23.9 | 0 | 436 | baseline |
+| Dec empty-v2 (pad untouched, 15 frames) | 153.7–154.2 | 19.8–20.1 | **0** | **0** | **healthy, matches Oct** |
+| Dec finger-v2 (pressed, 30 frames) | 200.6–205.8 | 39.6–53.6 | **77–228** | **671–1383** | **noisy finger** |
+| Dec finger-v2 − empty-v2 MIN/MED | ~54–57 | **27–31** | — | — | degraded (Oct was 17.1) |
+| Dec first-run noise MIN (mixed-up empty) | — | **69–70** | 1166 holes | — | journal 60–73 |
+
+Empty pad is healthy and stable when the test is followed. Finger
+contact images are degraded vs Oct (zeros + heavy saturation + high
+stddev). The empty-pad quality gate passes on `empty-v2` and fails on
+a noise stack. The Dec 10+ journal `probe_stddev` 60–73 required a
+bad background (noise accepted as empty); Phase 1 rejects that before
+matching. Remaining live risk after Phase 1: degraded finger images
+may still lower NCC against the Oct 20 gallery.
+
+## Phase 1–2 live results (2026-12-12, after median hold + 5-strip enroll)
+
+Host journal after the 5-strip gallery (`aay` × 15), threshold 0.30:
+
+| Window | pass | fail | rate | mean score |
+| --- | --- | --- | --- | --- |
+| 03:42 re-enroll (3-strip era, mid) | 14 | 11 | 56% | 0.406 |
+| **04:02 5-strip enroll onward** | **9** | **0** | **100%** | **0.536** |
+
+Verify scores in the 100% window: 0.4181–0.5901. `probe_stddev`
+19–27 (was 60–73 before Phase 1). `empty_pad=1` on every background.
+
+Enroll sections (5-strip, TOO_FAR 0.15): stored at similarities
+0.35, 0.33, 0.48, 0.45 (section 1 is FIRST). Neighbor retries at
+0.52–0.66 correctly asked to slide toward nail/joint.
+
+Placement lesson: three strips left tip presses at 0.17–0.24 with
+`probe_skin` 0.98 (height mismatch, not contact). Five strips
+tip → joint fixed that. Windows quality bar is 3–4/5; this session
+is 9/9.

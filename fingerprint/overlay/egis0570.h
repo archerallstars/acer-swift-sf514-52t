@@ -87,14 +87,14 @@ static unsigned char repeat_pkts[][EGIS0570_PKTSIZE] =
 #define EGIS0570_HOLD_BURSTS 3
 
 /*
- * Three user-visible enroll presses. The pad is a landscape strip
- * across a portrait fingertip, so each press is a different height
- * on the finger (toward the nail, centre, toward the joint). Each
- * press stores every hold burst. Verify scores the probe against
- * all stored strips and keeps the best. Consecutive strips after
- * the first must sit in the sweet band below.
+ * User-visible enroll presses along the fingertip (nail → joint).
+ * The pad is landscape 114×57; a finger sits portrait, so each press
+ * is one horizontal strip. Three strips left tip presses outside the
+ * gallery band (Dec 12 2026: full-coverage misses at 0.17–0.24 with
+ * probe_skin 0.98). Five neighbour strips span more of the pad.
+ * Verify matches the live press against any stored strip.
  */
-#define EGIS0570_ENROLL_STAGES 3
+#define EGIS0570_ENROLL_STAGES 5
 
 /*
  * Sweet band for enroll strips 2 and 3. Score is the best z-score
@@ -104,13 +104,16 @@ static unsigned char repeat_pkts[][EGIS0570_PKTSIZE] =
  *   in (TOO_FAR, TOO_SIMILAR)       neighbour overlap → store
  *   <= EGIS0570_ENROLL_TOO_FAR      jumped a gap → slide less
  *
- * Same-finger re-presses on this pad cluster around 0.43–0.55.
- * Live login misses in a gap were 0.23–0.28; TOO_FAR sits on
- * that cliff so those jumps retry. Do not stitch strips to cover
- * a gap; photograph the skin at enroll instead.
+ * Same-finger re-presses on this pad historically clustered around
+ * 0.43–0.55. Live login misses in a gap were 0.23–0.28; TOO_FAR sat
+ * on that cliff. Dec 12 2026 degraded finger images (zeros/sat,
+ * raw probe_stddev 40–54) depressed neighbor NCC to 0.09–0.24, so
+ * 0.25 rejected every strip 2 attempt. Floor is 0.15 to let current
+ * neighbors store; verify MATCH_THRESHOLD stays 0.30. Do not stitch
+ * strips to cover a gap; photograph the skin at enroll instead.
  */
 #define EGIS0570_ENROLL_TOO_SIMILAR 0.50
-#define EGIS0570_ENROLL_TOO_FAR 0.25
+#define EGIS0570_ENROLL_TOO_FAR 0.15
 
 /*
  * Clean-room ridge matcher accept point. Host journal on this

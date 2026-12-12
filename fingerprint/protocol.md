@@ -99,6 +99,24 @@ in the subtracted PGM. Subtract polarity is `frame - background`
 
 Finger-present gate: after subtracting the empty-pad background, mean ≥ 18 and stddev ≥ 7.
 
+## Dec 2026 capture re-test (Phase 0)
+
+2026-12-12, same `--init windows` path, `fingerprint/captures-dec/`:
+
+| Label | mean | stddev | zeros | saturated | vs Oct |
+| --- | --- | --- | --- | --- | --- |
+| empty-clean (pad untouched) | 153.2–153.7 | ~19.9 | 0 | 0 | healthy |
+| empty-dec (first capture) | 207–210 | 49–55 | 81–246 | 1092–1758 | noise |
+| finger-firm (pressed) | 205–209 | 39–49 | 84–158 | 709–1230 | noisy finger |
+| finger-dec (finger not on pad) | 153–154 | ~20 | 0 | 0 | healthy empty |
+
+Empty pad itself is healthy when clean. A noisy empty burst used as
+the MIN-of-5 background produces 17.94% holes and subtracted
+`probe_stddev` 69–70 — the Dec 10+ journal signature. The overlay
+now uses a temporal-median background with an empty-pad quality gate
+(mean 130–175, stddev ≤ 30, hole fraction ≤ 5%) and recaptures on
+failure.
+
 ## Init ACK behaviour
 
 The capture tool treats a 7-byte IN after every non-final packet as success. If a packet times out, note the index here; that is the first place to try the other `--init` list.

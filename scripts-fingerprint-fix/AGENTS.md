@@ -48,16 +48,17 @@ layering: root `AGENTS.md`. Chassis index: root `README.md`.
 - Matcher is clean-room contrast-normalize plus NCC in
   `egis0570-ridge.c` (rotation ±15° step 5°, translation ±20 px).
   Verify takes the best score across the three hold bursts and
-  every stored enroll strip. Enroll is three sections in a
-  consecutive sweet band (nail / neighbour / neighbour). A section
+  every stored enroll strip. Enroll is five sections in a
+  consecutive sweet band (tip → joint; Dec 12 2026: three strips
+  left tip presses at 0.17–0.24 with probe_skin 0.98). A section
   that scores ≥ 0.50 against an already stored strip is too similar
-  (slide more). A section that scores ≤ 0.25 against every stored
-  strip jumped a gap (slide less). Both retry
+  (slide more). A section that scores ≤ 0.15 against every stored strip jumped a gap (slide less). Both retry
   `FP_DEVICE_RETRY_CENTER_FINGER`. Verify stays best single-strip
   NCC ≥ 0.30; do not stitch sections to cover a gap. Each section
-  stores every hold burst. Do not bring back the mean≥28 / skin≥0.55
-  enroll gate. No vendor engine unless Phase 4 on a live corpus
-  fails.
+  stores every hold burst (temporal median of the 5-frame burst).
+  Do not bring back the mean≥28 / skin≥0.55 enroll gate. TOO_FAR is
+  0.15. Verify MATCH_THRESHOLD stays 0.30. No vendor engine unless
+  Phase 4 on a live corpus fails.
 - `systemd/sf514-egis0570.conf` must keep `LD_LIBRARY_PATH` on
   `/var/usrlocal/lib64` so it works when `/usr/local` is not a symlink.
 - Overlay files always go under `/var/usrlocal` and `/etc`, never

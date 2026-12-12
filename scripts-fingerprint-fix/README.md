@@ -22,7 +22,7 @@ Deeper research notes: [`fingerprint/diagnosis.md`](../fingerprint/diagnosis.md)
 | Type | Landscape press pad below the arrow keys (finger sits portrait), five 114×57 frames per capture |
 | Stock driver | Fedora `egis0570` (swipe + NBIS) |
 | Overlay matcher | z-score NCC, threshold 0.30 |
-| Enroll | 3 neighbouring strips, sweet band 0.25–0.50 |
+| Enroll | 5 neighbouring strips, sweet band 0.15–0.50 |
 | Quality bar | Official Windows driver on this chassis is about 3–4 accepts out of 5 |
 
 ```
@@ -41,8 +41,8 @@ Live on Fedora Silverblue 44 on this chassis:
 | Step | Result |
 | --- | --- |
 | Enumerate | `fprintd-list` names Egis 0570, `scan-type` is `press` |
-| Enroll | three neighbouring stages (sweet band 0.25–0.50), gallery `aay` × 9 |
-| Verify | same-finger hit rate matches Windows on this pad (about 3–4 out of 5) |
+| Enroll | five neighbouring stages (tip → joint, sweet band 0.15–0.50), gallery `aay` × 15 |
+| Verify | 9/9 pass (100%) at 0.30 after 5-strip enroll (2026-12-12), mean 0.536; above the Windows 3–4/5 bar |
 | Login | GDM `gdm-fingerprint` + `pam_fprintd` (session unlock works) |
 
 ## Distro support
@@ -156,14 +156,17 @@ sits portrait on it, so each press is only one height of the fingertip.
 That is how this sensor is used, including on the official Windows
 driver.
 
-Three enroll presses, **neighbouring heights** on the same finger:
+Five enroll presses, **neighbouring heights** on the same finger
+(tip → joint), so the gallery covers more of the pad:
 
-1. Toward the nail
-2. A little toward the joint (overlap the first strip)
-3. A little farther toward the joint (overlap the second)
+1. Tip (toward the nail) — full coverage of the pad by the tip
+2. A little toward the joint (overlap strip 1)
+3. Centre of the fingertip (overlap strip 2)
+4. A little farther toward the joint (overlap strip 3)
+5. Still farther toward the joint (overlap strip 4)
 
 Hold about a second, then lift. Slide only a little between presses
-so the three strips form a continuous band. If fprintd says the
+so the five strips form a continuous band. If fprintd says the
 finger is not centered, the journal says either slide toward nail
 or joint (same height as a stored strip) or slide less (jumped a
 gap). Verify matches the live press against any stored strip.
@@ -310,8 +313,12 @@ from; unlock is still one live strip vs the gallery at 0.30.
 
 ## Findings
 
-Live on this chassis. Threshold is 0.30 from the host journal
-(156 verifies at 0.44 were 41% pass; 0.30 is 79%).
+Live on this chassis. Threshold is 0.30. After the Dec 12 2026
+capture-path fixes (median background + empty-pad gate, temporal-median
+hold, 5-strip enroll, TOO_FAR 0.15): host journal 9/9 pass (100%),
+mean score 0.536, range 0.42–0.59, `probe_stddev` 19–27. That is
+above the Windows 3–4/5 bar. Earlier same day, 3-strip enroll left
+tip presses at 0.17–0.24 with `probe_skin` 0.98 (height mismatch).
 
 ### Stock Fedora treats a press pad as a swipe
 
@@ -377,7 +384,7 @@ the nail or the joint is a different strip.
 
 Enroll is three sections in a consecutive **sweet band**. A new
 strip that scores ≥ 0.50 against a stored one is the same height
-(slide more). A strip that scores ≤ 0.25 against every stored one
+(slide more). A strip that scores ≤ 0.15 against every stored one
 jumped a gap (slide less). Both retry as
 `enroll-finger-not-centered`. A neighbour in between is stored.
 Each section stores all three hold bursts, so the gallery is
@@ -409,7 +416,7 @@ on the same pad reached that bar. Example session (threshold 0.48,
 
 That is 5/7 in this sample, in the same band as Windows. The two
 misses (0.28 and 0.23) were presses in a gap between far-apart
-enroll islands. Consecutive sweet-band enroll (0.25–0.50) photographs
+enroll islands. Consecutive sweet-band enroll (0.15–0.50) photographs
 that in-between skin. Live-tested on this chassis after that change.
 
 A later 23-press sample after sweet-band enroll still sat on a
@@ -492,7 +499,10 @@ Score two captured PGM frames with the same matcher the overlay uses:
 - Matcher threshold 0.30 is from the host journal on this chassis
   (156 verifies at 0.44 were 64/156; 0.30 is 123/156). Full-coverage
   misses remaining at 0.30 sit at 0.26–0.29. Enroll sweet-band
-  `TOO_FAR` 0.25 is live-tested on this chassis (from those 0.23–0.28
+  `TOO_FAR` was 0.25 (from gap misses 0.23–0.28); it is **0.15** as of
+  2026-12-12 because degraded finger images put neighbor enroll NCC at
+  0.09–0.24 and 0.25 rejected every strip 2 attempt. Verify
+  `MATCH_THRESHOLD` stays 0.30.
   gap misses).
 - 114×57 is a small landscape pad with a portrait finger. Adjacent
   fingers on the same hand are the hard case. No other-finger corpus

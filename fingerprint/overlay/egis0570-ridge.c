@@ -27,6 +27,16 @@
 #define EGIS0570_RIDGE_MIN_OVERLAP_FRACTION 0.45
 /* Journal-only: subtracted pixel at or above this value counts as signal. */
 #define EGIS0570_RIDGE_SIGNAL_THRESHOLD 12
+/* Empty-pad raw-frame band on this chassis (Windows init). */
+#define EGIS0570_RIDGE_EMPTY_MIN_MEAN 130.0
+#define EGIS0570_RIDGE_EMPTY_MAX_MEAN 175.0
+#define EGIS0570_RIDGE_EMPTY_MAX_STDDEV 30.0
+#define EGIS0570_RIDGE_EMPTY_MAX_HOLE_FRACTION 0.05
+#define EGIS0570_RIDGE_EMPTY_QUIET_LEVEL 100
+/* Healthy subtracted-ridge stddev on this pad is ~17; reject outliers. */
+#define EGIS0570_RIDGE_HEALTHY_STDDEV_MIN 5.0
+#define EGIS0570_RIDGE_HEALTHY_STDDEV_MAX 35.0
+#define EGIS0570_RIDGE_STDDEV_MATCH_SLACK 8.0
 
 double
 egis0570_ridge_frame_mean (const uint8_t *frame_bytes,
@@ -62,6 +72,148 @@ egis0570_ridge_frame_stddev (const uint8_t *frame_bytes,
     }
 
   return sqrt (sum_squares / (double) pixel_count);
+}
+
+void
+egis0570_ridge_frame_pixel_counts (const uint8_t *frame_bytes,
+                                   int            pixel_count,
+                                   int            quiet_threshold,
+                                   int            bright_threshold,
+                                   int           *out_quiet_count,
+                                   int           *out_bright_count)
+{
+  int pixel_index;
+  int quiet_count = 0;
+  int bright_count = 0;
+
+  if (frame_bytes == NULL || pixel_count <= 0)
+    {
+      if (out_quiet_count != NULL)
+        *out_quiet_count = 0;
+      if (out_bright_count != NULL)
+        *out_bright_count = 0;
+      return;
+    }
+
+  for (pixel_index = 0; pixel_index < pixel_count; pixel_index++)
+    {
+      if (frame_bytes[pixel_index] <= quiet_threshold)
+        quiet_count += 1;
+      else
+        {
+          /* not a quiet / hole pixel */
+        }
+      if (frame_bytes[pixel_index] >= bright_threshold)
+        bright_count += 1;
+      else
+        {
+          /* not a bright / saturated pixel */
+        }
+    }
+
+  if (out_quiet_count != NULL)
+    *out_quiet_count = quiet_count;
+  else
+    {
+      /* caller does not need the quiet count */
+    }
+  if (out_bright_count != NULL)
+    *out_bright_count = bright_count;
+  else
+    {
+      /* caller does not need the bright count */
+    }
+}
+
+void
+egis0570_ridge_build_background_median (const uint8_t *stack_bytes,
+                                        int            frame_size_bytes,
+                                        int            stack_count,
+                                        uint8_t       *out_background_bytes)
+{
+  int pixel_index;
+
+  if (stack_bytes == NULL || out_background_bytes == NULL ||
+      frame_size_bytes <= 0 || stack_count <= 0)
+    return;
+
+  if (stack_count == 1)
+    {
+      memcpy (out_background_bytes, stack_bytes, (size_t) frame_size_bytes);
+      return;
+    }
+
+  for (pixel_index = 0; pixel_index < frame_size_bytes; pixel_index++)
+    {
+      /* Insertion sort of the stack column; stack_count is 5. */
+      uint8_t sorted[8];
+      int write_count = 0;
+      int read_index;
+
+      if (stack_count > 8)
+        {
+          /* Defensive: clamp to first 8 frames. */
+          for (read_index = 0; read_index < 8; read_index++)
+            sorted[read_index] = stack_bytes[read_index * frame_size_bytes + pixel_index];
+          write_count = 8;
+        }
+      else
+        {
+          for (read_index = 0; read_index < stack_count; read_index++)
+            {
+              uint8_t value = stack_bytes[read_index * frame_size_bytes + pixel_index];
+              int insert_at = write_count;
+
+              while (insert_at > 0 && sorted[insert_at - 1] > value)
+                {
+                  sorted[insert_at] = sorted[insert_at - 1];
+                  insert_at -= 1;
+                }
+              sorted[insert_at] = value;
+              write_count += 1;
+            }
+        }
+
+      if (write_count % 2 == 1)
+        out_background_bytes[pixel_index] = sorted[write_count / 2];
+      else
+        {
+          int upper = sorted[write_count / 2];
+          int lower = sorted[write_count / 2 - 1];
+          out_background_bytes[pixel_index] = (uint8_t) ((upper + lower) / 2);
+        }
+    }
+}
+
+int
+egis0570_ridge_background_is_empty_pad (const uint8_t *background_bytes,
+                                        int            pixel_count)
+{
+  double mean_value;
+  double stddev_value;
+  int quiet_count = 0;
+  int bright_count = 0;
+  double hole_fraction;
+
+  if (background_bytes == NULL || pixel_count <= 0)
+    return 0;
+
+  mean_value = egis0570_ridge_frame_mean (background_bytes, pixel_count);
+  stddev_value = egis0570_ridge_frame_stddev (background_bytes, pixel_count, mean_value);
+  egis0570_ridge_frame_pixel_counts (background_bytes, pixel_count,
+                                     EGIS0570_RIDGE_EMPTY_QUIET_LEVEL, 250,
+                                     &quiet_count, &bright_count);
+  hole_fraction = (double) quiet_count / (double) pixel_count;
+
+  if (mean_value < EGIS0570_RIDGE_EMPTY_MIN_MEAN ||
+      mean_value > EGIS0570_RIDGE_EMPTY_MAX_MEAN)
+    return 0; /* finger-on-pad (~212) or washed-out / wrong init */
+  if (stddev_value > EGIS0570_RIDGE_EMPTY_MAX_STDDEV)
+    return 0; /* noisy stack */
+  if (hole_fraction > EGIS0570_RIDGE_EMPTY_MAX_HOLE_FRACTION)
+    return 0; /* MIN-style holes or glitch pixels */
+  else
+    return 1; /* healthy empty pad */
 }
 
 void
@@ -121,6 +273,47 @@ egis0570_ridge_finger_present (const uint8_t *frame_bytes,
   return present;
 }
 
+int
+egis0570_ridge_finger_present_majority (const uint8_t *stack_bytes,
+                                        const uint8_t *background_bytes,
+                                        int            frame_size_bytes,
+                                        int            stack_count,
+                                        int            minimum_count,
+                                        double         minimum_mean,
+                                        double         minimum_stddev)
+{
+  int frame_index;
+  int present_count = 0;
+
+  if (stack_bytes == NULL || background_bytes == NULL ||
+      frame_size_bytes <= 0 || stack_count <= 0 || minimum_count <= 0)
+    return 0;
+
+  for (frame_index = 0; frame_index < stack_count; frame_index++)
+    {
+      const uint8_t *frame_bytes = stack_bytes + (frame_index * frame_size_bytes);
+      int present;
+
+      present = egis0570_ridge_finger_present (frame_bytes, background_bytes,
+                                               frame_size_bytes,
+                                               minimum_mean, minimum_stddev);
+      if (present)
+        present_count += 1;
+      else
+        {
+          /* this frame of the burst is not a finger */
+        }
+    }
+
+  return (present_count >= minimum_count) ? 1 : 0;
+}
+
+/*
+ * Keep the most plausible frame of a burst. Raw max stddev always
+ * prefers a corrupt frame (std 28–73) over healthy ridges (~17).
+ * Score each candidate by how close its subtracted stddev is to the
+ * burst median, preferring in-band frames over outliers.
+ */
 void
 egis0570_ridge_pick_best_frame (const uint8_t *capture_payload,
                                 const uint8_t *background_bytes,
@@ -130,12 +323,18 @@ egis0570_ridge_pick_best_frame (const uint8_t *capture_payload,
 {
   int frame_index;
   int best_index = 0;
-  double best_stddev = -1.0;
+  double stddevs[16];
+  double median_stddev;
+  double best_distance = -1.0;
+  int usable_count = 0;
   uint8_t *subtracted;
 
   if (capture_payload == NULL || best_frame_bytes == NULL ||
       frame_size_bytes <= 0 || frame_count <= 0)
     return;
+
+  if (frame_count > 16)
+    frame_count = 16;
 
   subtracted = malloc ((size_t) frame_size_bytes);
   if (subtracted == NULL)
@@ -148,16 +347,70 @@ egis0570_ridge_pick_best_frame (const uint8_t *capture_payload,
     {
       const uint8_t *frame_bytes = capture_payload + (frame_index * frame_size_bytes);
       double mean_value;
-      double stddev_value;
 
       egis0570_ridge_subtract_background (frame_bytes, background_bytes,
                                           subtracted, frame_size_bytes);
       mean_value = egis0570_ridge_frame_mean (subtracted, frame_size_bytes);
-      stddev_value = egis0570_ridge_frame_stddev (subtracted, frame_size_bytes, mean_value);
-      if (stddev_value > best_stddev)
+      stddevs[frame_index] = egis0570_ridge_frame_stddev (subtracted,
+                                                          frame_size_bytes,
+                                                          mean_value);
+    }
+
+  /* Median of the burst stddevs (frame_count is small). */
+  {
+    double sorted[16];
+    int sort_index;
+    int inner_index;
+
+    for (sort_index = 0; sort_index < frame_count; sort_index++)
+      sorted[sort_index] = stddevs[sort_index];
+    for (sort_index = 1; sort_index < frame_count; sort_index++)
+      {
+        double key = sorted[sort_index];
+        inner_index = sort_index - 1;
+        while (inner_index >= 0 && sorted[inner_index] > key)
+          {
+            sorted[inner_index + 1] = sorted[inner_index];
+            inner_index -= 1;
+          }
+        sorted[inner_index + 1] = key;
+      }
+    if (frame_count % 2 == 1)
+      median_stddev = sorted[frame_count / 2];
+    else
+      median_stddev = 0.5 * (sorted[frame_count / 2 - 1] + sorted[frame_count / 2]);
+  }
+
+  /*
+   * Prefer in-band frames (healthy subtracted stddev is ~17) whose
+   * stddev is closest to the burst median. Fall back to nearest
+   * median if every frame is out of band.
+   */
+  for (frame_index = 0; frame_index < frame_count; frame_index++)
+    {
+      int in_band = (stddevs[frame_index] >= EGIS0570_RIDGE_HEALTHY_STDDEV_MIN &&
+                     stddevs[frame_index] <= EGIS0570_RIDGE_HEALTHY_STDDEV_MAX);
+      double distance;
+
+      if (in_band)
+        usable_count += 1;
+      else
         {
-          best_stddev = stddev_value;
+          /* outlier frame */
+        }
+
+      distance = fabs (stddevs[frame_index] - median_stddev);
+      if (in_band)
+        distance -= EGIS0570_RIDGE_STDDEV_MATCH_SLACK; /* prefer in-band */
+
+      if (best_distance < 0.0 || distance < best_distance)
+        {
+          best_distance = distance;
           best_index = frame_index;
+        }
+      else
+        {
+          /* this frame is a worse match to the burst median */
         }
     }
 
@@ -165,6 +418,7 @@ egis0570_ridge_pick_best_frame (const uint8_t *capture_payload,
           capture_payload + (best_index * frame_size_bytes),
           (size_t) frame_size_bytes);
   free (subtracted);
+  (void) usable_count;
 }
 
 /*

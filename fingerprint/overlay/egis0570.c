@@ -75,6 +75,8 @@ struct _FpDeviceEgis0570
   guint8  *background;
   guint8  *hold_frames[EGIS0570_HOLD_BURSTS];
   int      hold_frame_count;
+  int      background_attempts;
+  gboolean background_remove_reported;
 };
 
 G_DECLARE_FINAL_TYPE (FpDeviceEgis0570, fpi_device_egis0570, FPI, DEVICE_EGIS0570, FpDevice);
@@ -107,41 +109,50 @@ update_background_from_payload (FpDeviceEgis0570 *self,
 {
   int frame_index;
   int pixel_index;
+  int quiet_count = 0;
+  int bright_count = 0;
+  double mean_value;
+  double stddev_value;
 
   if (!self->background)
     self->background = g_malloc (EGIS0570_IMGSIZE);
 
-  memset (self->background, 255, EGIS0570_IMGSIZE);
+  /*
+   * Temporal median of the 5 frames, not per-pixel MIN. MIN bakes
+   * glitch holes into the background (Dec 10 2026: 17.94% holes,
+   * probe_stddev ~70 after subtract).
+   */
+  egis0570_ridge_build_background_median (payload, EGIS0570_IMGSIZE,
+                                          EGIS0570_IMGCOUNT,
+                                          self->background);
 
-  for (frame_index = 0; frame_index < EGIS0570_IMGCOUNT; frame_index++)
-    {
-      const guint8 *frame = payload + (frame_index * EGIS0570_IMGSIZE);
-      for (pixel_index = 0; pixel_index < EGIS0570_IMGSIZE; pixel_index++)
-        {
-          if (frame[pixel_index] < self->background[pixel_index])
-            self->background[pixel_index] = frame[pixel_index];
-        }
-    }
+  mean_value = egis0570_ridge_frame_mean (self->background, EGIS0570_IMGSIZE);
+  stddev_value = egis0570_ridge_frame_stddev (self->background, EGIS0570_IMGSIZE, mean_value);
+  egis0570_ridge_frame_pixel_counts (self->background, EGIS0570_IMGSIZE,
+                                     100, 250, &quiet_count, &bright_count);
+  g_message ("background mean=%.2f stddev=%.2f quiet=%d bright=%d empty_pad=%d",
+             mean_value, stddev_value, quiet_count, bright_count,
+             egis0570_ridge_background_is_empty_pad (self->background,
+                                                     EGIS0570_IMGSIZE));
+
+  (void) frame_index;
+  (void) pixel_index;
 }
 
 static gboolean
 payload_has_finger (FpDeviceEgis0570 *self,
                     const guint8     *payload)
 {
-  int frame_index;
-
-  for (frame_index = 0; frame_index < EGIS0570_IMGCOUNT; frame_index++)
-    {
-      const guint8 *frame = payload + (frame_index * EGIS0570_IMGSIZE);
-      if (egis0570_ridge_finger_present (frame,
-                                         self->background,
-                                         EGIS0570_IMGSIZE,
-                                         EGIS0570_MIN_MEAN,
-                                         EGIS0570_MIN_STDDEV))
-        return TRUE;
-    }
-
-  return FALSE;
+  /*
+   * Majority of the 5 frames must pass the present gate. One noisy
+   * frame no longer trips a hold by itself.
+   */
+  return egis0570_ridge_finger_present_majority (payload, self->background,
+                                                 EGIS0570_IMGSIZE,
+                                                 EGIS0570_IMGCOUNT,
+                                                 3,
+                                                 EGIS0570_MIN_MEAN,
+                                                 EGIS0570_MIN_STDDEV);
 }
 
 /* Free every stored hold burst and reset the count. */
@@ -175,14 +186,30 @@ remember_hold_burst_frame (FpDeviceEgis0570 *self,
   else
     {
       slot_index = self->hold_frame_count;
-      egis0570_ridge_pick_best_frame (payload,
-                                      self->background,
-                                      candidate,
-                                      EGIS0570_IMGSIZE,
-                                      EGIS0570_IMGCOUNT);
+      /*
+       * Per-pixel temporal median of the 5-frame burst, not a single
+       * raw member. Dec 12 2026 finger frames carry zeros/sat and raw
+       * stddev 40–54; median kills impulse noise before subtract.
+       */
+      egis0570_ridge_build_background_median (payload,
+                                              EGIS0570_IMGSIZE,
+                                              EGIS0570_IMGCOUNT,
+                                              candidate);
       if (!self->hold_frames[slot_index])
         self->hold_frames[slot_index] = g_malloc (EGIS0570_IMGSIZE);
       memcpy (self->hold_frames[slot_index], candidate, EGIS0570_IMGSIZE);
+      {
+        double mean_value;
+        double stddev_value;
+        guint8 subtracted[EGIS0570_IMGSIZE];
+
+        egis0570_ridge_subtract_background (candidate, self->background,
+                                            subtracted, EGIS0570_IMGSIZE);
+        mean_value = egis0570_ridge_frame_mean (subtracted, EGIS0570_IMGSIZE);
+        stddev_value = egis0570_ridge_frame_stddev (subtracted, EGIS0570_IMGSIZE, mean_value);
+        g_message ("hold store slot=%d probe_mean=%.2f probe_stddev=%.2f",
+                   slot_index, mean_value, stddev_value);
+      }
       self->hold_frame_count += 1;
     }
 }
@@ -196,7 +223,7 @@ remember_hold_burst_frame (FpDeviceEgis0570 *self,
  * nothing to score. First section is always FIRST. A later
  * section must sit in the sweet band: below TOO_SIMILAR and
  * above TOO_FAR. A score below 0 (unusable gallery) does not
- * block enroll.
+ * block enroll. Five sections span tip → joint on this pad.
  */
 static enum Egis0570EnrollStripSpacing
 enroll_classify_strip_spacing (
@@ -714,8 +741,58 @@ data_resp_cb (FpiUsbTransfer *transfer,
 
   if (self->phase == EGIS0570_PHASE_BACKGROUND)
     {
+      double background_mean;
+
       update_background_from_payload (self, transfer->buffer);
-      self->phase = EGIS0570_PHASE_WAIT_FINGER;
+      background_mean = egis0570_ridge_frame_mean (self->background,
+                                                   EGIS0570_IMGSIZE);
+      if (egis0570_ridge_background_is_empty_pad (self->background,
+                                                  EGIS0570_IMGSIZE))
+        {
+          self->phase = EGIS0570_PHASE_WAIT_FINGER;
+          self->background_remove_reported = FALSE;
+          self->pkt_type = EGIS0570_PKT_REPEAT;
+          fpi_ssm_next_state (transfer->ssm);
+          return;
+        }
+
+      /*
+       * Finger still on the pad during the empty burst (common when
+       * enroll stage N+1 starts before the user lifts). Ask to remove
+       * and wait; do not fail the action.
+       */
+      if (background_mean >= 180.0)
+        {
+          g_message ("background has finger (mean=%.2f); waiting for empty pad",
+                     background_mean);
+          fpi_device_report_finger_status_changes (dev,
+                                                   FP_FINGER_STATUS_PRESENT,
+                                                   FP_FINGER_STATUS_NONE);
+          if (!self->background_remove_reported &&
+              fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_ENROLL &&
+              !self->action_reported)
+            {
+              fpi_device_enroll_progress (dev, self->enroll_stage, NULL,
+                                          fpi_device_retry_new (FP_DEVICE_RETRY_REMOVE_FINGER));
+              self->background_remove_reported = TRUE;
+            }
+          self->pkt_type = EGIS0570_PKT_REPEAT;
+          fpi_ssm_next_state (transfer->ssm);
+          return;
+        }
+
+      /* Noise / wrong init on an empty-looking pad: recapture. */
+      self->background_attempts += 1;
+      g_message ("background rejected (attempt=%d); recapturing empty pad",
+                 self->background_attempts);
+      if (self->background_attempts >= 5)
+        {
+          fpi_ssm_mark_failed (transfer->ssm,
+                               g_error_new_literal (G_IO_ERROR,
+                                                    G_IO_ERROR_FAILED,
+                                                    "background capture failed quality gate"));
+          return;
+        }
       self->pkt_type = EGIS0570_PKT_REPEAT;
       fpi_ssm_next_state (transfer->ssm);
       return;
@@ -916,6 +993,8 @@ start_capture_loop (FpDevice *dev)
   self->pkt_type = EGIS0570_PKT_INIT;
   self->phase = EGIS0570_PHASE_BACKGROUND;
   self->hold_bursts = 0;
+  self->background_attempts = 0;
+  self->background_remove_reported = FALSE;
   clear_hold_frames (self);
   g_clear_pointer (&self->background, g_free);
 
