@@ -7,9 +7,9 @@ an ostree/immutable image.
 
 Each fix is a `scripts-<area>-fix/` tree with its own install,
 uninstall, and verify. Most installers write `/etc` and `/var`.
-The iGPU fix only changes bootloader kernel arguments. None of
-them write `/usr`, so the same layer works on Fedora Atomic and
-on a mutable distro.
+The iGPU and shutdown-diagnostic fixes only change bootloader
+kernel arguments. None of them write `/usr`, so the same layer
+works on Fedora Atomic and on a mutable distro.
 
 ## Hardware
 
@@ -29,7 +29,8 @@ on a mutable distro.
 | --- | --- | --- |
 | Audio (Intel AVS + Realtek ALC255) | [`scripts-audio-fix/README.md`](scripts-audio-fix/README.md) | shipped |
 | Fingerprint (EgisTec 1c7a:0570) | [`scripts-fingerprint-fix/README.md`](scripts-fingerprint-fix/README.md) | live-tested on this chassis |
-| iGPU (i915 display C-states) | [`scripts-igpu-fix/README.md`](scripts-igpu-fix/README.md) | `enable_dc=0` mitigation; occasional S5 hang remains (2026-10-14); platform class also on Windows |
+| iGPU (i915 display C-states) | [`scripts-igpu-fix/README.md`](scripts-igpu-fix/README.md) | `enable_dc=0` mitigation; S5 hang recurred 2026-12-28 with it live; platform class also on Windows |
+| Shutdown diagnostics (verbose console + pstore capture) | [`scripts-shutdown-fix/README.md`](scripts-shutdown-fix/README.md) | kargs prepared; capture the next hang; not a fix |
 | BIOS Setup access (Limine + systemd-boot + Insyde F2 hang) | [`scripts-bios-fix/README.md`](scripts-bios-fix/README.md) | documented + recovery helper (Limine live-tested; systemd-boot same firmware class) |
 
 New work goes in a new `scripts-<area>-fix/` directory. Do not dump
@@ -38,13 +39,19 @@ unrelated fixes into `scripts-audio-fix/`.
 ## How a fix layers
 
 - Prefer `/etc` and `/var`. If the payload normally lives under `/usr`,
-  overlay or bind it from `/var`. The iGPU fix is bootloader kargs
-  (`rpm-ostree` or `grubby`) instead of copied files.
+  overlay or bind it from `/var`. The iGPU fix and shutdown
+  diagnostics are bootloader kargs (`rpm-ostree` or `grubby`)
+  instead of copied files.
 - `install.sh` enables what it copies (or stages kargs). `uninstall.sh`
   stops, disables, and deletes those units and files only, or removes
   that fix's kargs.
 - Scripts re-exec via `distrobox-host-exec` when started inside distrobox.
   Run them on the **host**.
+
+## Verification and security
+
+- Live verification outline: [`TESTING.md`](TESTING.md)
+- Threat model: [`SECURITY.md`](SECURITY.md)
 
 ## License
 
