@@ -6,10 +6,12 @@ not yet in the upstream kernel or related projects lives here, as a
 an ostree/immutable image.
 
 Each fix is a `scripts-<area>-fix/` tree with its own install,
-uninstall, and verify. Most installers write `/etc` and `/var`.
-The iGPU and shutdown-diagnostic fixes only change bootloader
-kernel arguments. None of them write `/usr`, so the same layer
-works on Fedora Atomic and on a mutable distro.
+uninstall, and verify. Diagnostic-only capture layers use
+`scripts-<area>-capture/` (currently `scripts-shutdown-capture/`) and
+are not fixes. Most installers write `/etc` and `/var`. The iGPU fix
+and shutdown capture only change bootloader kernel arguments. None of
+them write `/usr`, so the same layer works on Fedora Atomic and on a
+mutable distro.
 
 ## Hardware
 
@@ -29,19 +31,22 @@ works on Fedora Atomic and on a mutable distro.
 | --- | --- | --- |
 | Audio (Intel AVS + Realtek ALC255) | [`scripts-audio-fix/README.md`](scripts-audio-fix/README.md) | shipped |
 | Fingerprint (EgisTec 1c7a:0570) | [`scripts-fingerprint-fix/README.md`](scripts-fingerprint-fix/README.md) | live-tested on this chassis |
-| iGPU (i915 display C-states) | [`scripts-igpu-fix/README.md`](scripts-igpu-fix/README.md) | `enable_dc=0` mitigation; S5 hang recurred 2026-12-28 with it live; platform class also on Windows |
-| Shutdown diagnostics (verbose console + pstore capture) | [`scripts-shutdown-fix/README.md`](scripts-shutdown-fix/README.md) | kargs prepared; capture the next hang; not a fix |
+| iGPU (i915 display C-states) | [`scripts-igpu-fix/README.md`](scripts-igpu-fix/README.md) | `enable_dc=0` mitigation; S5 hang still occurs (2026-12-30 capture proved post-kernel ACPI/firmware S5); platform class also on Windows |
+| Shutdown fix (ACPI S5 TPM hwrng off + poweroff TPM unbind) | [`scripts-shutdown-fix/README.md`](scripts-shutdown-fix/README.md) | live-tested 2026-12-30 (clean poweroff, verify 13/13, TPM unbind marker); keeps TPM available for Omarchy; repeat over more shutdowns |
+| Shutdown capture (verbose console + pstore diagnostics) | [`scripts-shutdown-capture/README.md`](scripts-shutdown-capture/README.md) | capture proven 2026-12-30; prompt-visibility revision live-tested 2026-12-30 (37/37 verify); not a fix |
 | BIOS Setup access (Limine + systemd-boot + Insyde F2 hang) | [`scripts-bios-fix/README.md`](scripts-bios-fix/README.md) | documented + recovery helper (Limine live-tested; systemd-boot same firmware class) |
 
-New work goes in a new `scripts-<area>-fix/` directory. Do not dump
-unrelated fixes into `scripts-audio-fix/`.
+New fixes go in a new `scripts-<area>-fix/` directory. Diagnostic-only
+layers use `scripts-<area>-capture/` and must not be named `-fix`. Do
+not dump unrelated fixes into `scripts-audio-fix/`.
 
 ## How a fix layers
 
 - Prefer `/etc` and `/var`. If the payload normally lives under `/usr`,
-  overlay or bind it from `/var`. The iGPU fix and shutdown
-  diagnostics are bootloader kargs (`rpm-ostree` or `grubby`)
-  instead of copied files.
+  overlay or bind it from `/var`. The iGPU fix and shutdown capture
+  are bootloader kargs (`rpm-ostree` or `grubby`) instead of copied
+  files. The shutdown fix installs systemd units under `/etc` and
+  helper scripts under `/var/lib/sf514-shutdown-fix`.
 - `install.sh` enables what it copies (or stages kargs). `uninstall.sh`
   stops, disables, and deletes those units and files only, or removes
   that fix's kargs.

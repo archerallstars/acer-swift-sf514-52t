@@ -1,0 +1,17 @@
+[Unit]
+Description=Unbind TPM driver before ACPI S5 poweroff on Acer Swift SF514-52T
+DefaultDependencies=no
+After=systemd-journald.service
+Before=shutdown.target systemd-poweroff.service
+ConditionPathExists=/sys/class/tpm/tpm0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# init_t cannot execute a script labeled var_lib_t under SELinux
+# (status 203/EXEC). /usr/bin/bash is shell_exec_t and reads the
+# script as data.
+ExecStart=/usr/bin/bash /var/lib/sf514-shutdown-fix/unbind-tpm-at-shutdown.sh
+
+[Install]
+WantedBy=poweroff.target

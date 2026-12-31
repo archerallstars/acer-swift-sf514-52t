@@ -1,96 +1,104 @@
-# Agent instructions — shutdown diagnostics
+# Agent instructions — shutdown fix
 
-Load-bearing rules for `scripts-shutdown-fix/`. This is a temporary
-diagnostic capture layer for the random shutdown hang, not a fix.
+Load-bearing rules for `scripts-shutdown-fix/`. This is the real
+mitigation for the Acer Swift SF514-52T ACPI S5 shutdown hang. The
+kernel-argument capture layer is separate in
+`scripts-shutdown-capture/`.
 
 User-facing steps: `scripts-shutdown-fix/README.md`. Repo-wide
 layering: root `AGENTS.md`. Chassis index: root `README.md`.
 
 ## Do not
 
-- Treat this layer as a fix for the hang. It only makes the next hang
-  visible and persistent.
-- Never call `rpm-ostree kargs` once per token in a loop. Each call
-  creates a new deployment and recomposes layered packages on ostree.
-  Build one options array with all `--append-if-missing=...` and
-  `--delete-if-present=...` flags and invoke `rpm-ostree kargs` once
-  per install or uninstall. Batch grubby the same way.
-- Invoke the bootloader mutation call when staged kargs already match.
-  Skip the `rpm-ostree kargs` or `grubby` update call when no token
-  changes.
-- Start a bootloader change while `rpm-ostree status` reports
-  `State: busy`. The busy refusal runs before planning and applies even
-  to a no-op rerun; wait for idle.
+- Disable Intel PTT/TPM in BIOS from this layer, or use a boot-time
+  `initcall_blacklist=tpm_init`/full TPM blacklist. The goal is to keep
+  the TPM usable for the session and for Omarchy TPM features while
+  removing only the hwrng source and the poweroff-time driver binding.
+- Start or restart `sf514-shutdown-tpm-unbind.service` during a normal
+  session. It is wanted by `poweroff.target` only; starting it manually
+  unbinds the TPM immediately. Install enables it without starting;
+  uninstall only disables it.
+- Write `none` to `rng_current` when the current source is not a
+  `tpm-rng-*` source. Leave unrelated hwrng sources and hardware
+  untouched.
+- Remove `/dev/tpm0`, `/dev/tpmrm0`, or TPM sysfs support as a
+  "simplification". Verify must see TPM version 2 and both character
+  devices present.
+- Direct-exec a `/var/lib/sf514-shutdown-fix/*.sh` helper from a
+  systemd unit. Under SELinux Enforcing, `init_t` is denied execute on
+  the `var_lib_t` script type (status 203/EXEC). Both units must use
+  `ExecStart=/usr/bin/bash <helper>`; bash is `shell_exec_t` and reads
+  the script as data. Verify checks this wrapper in both unit files.
 - Touch `scripts-audio-fix/`, `scripts-bios-fix/`,
-  `scripts-fingerprint-fix/`, or `scripts-igpu-fix/` files.
-- Add, remove, or change `i915.enable_dc=0` or
-  `i915.enable_psr=0` here. The iGPU fix owns those arguments.
-- Copy anything into `/usr`. This layer only changes bootloader kernel
-  arguments (`rpm-ostree kargs` or `grubby`).
-- Replace `nmi_watchdog=1,panic` with a `hardlockup_panic=1` boot
-  token. Current kernels parse hard-lockup panic through the
-  `nmi_watchdog=` setup handler.
-- Add `panic_on_warn=1`. Unrelated warnings (for example the btrfs
-  kswapd warning) would panic the machine.
-- Drop `efi_pstore.pstore_disable=N`. Fedora builds with
-  `CONFIG_EFI_VARS_PSTORE_DEFAULT_DISABLE=y`, which leaves the EFI
-  pstore backend inactive.
-- Drop `printk.always_kmsg_dump=Y`. Without it, normal shutdown does
-  not dump the kernel log to pstore.
-- Delete archived pstore records from `/var/lib/systemd/pstore` during
-  install or uninstall.
-- Run `sudo ./scripts-shutdown-fix/install.sh` on this machine unless
-  the user asks.
+  `scripts-fingerprint-fix/`, `scripts-igpu-fix/`,
+  `scripts-shutdown-capture/`, `ucm2/`, `systemd/`, `fingerprint/`, or
+  `udev/`.
+- Copy anything into `/usr`. Helper scripts live under
+  `/var/lib/sf514-shutdown-fix` and systemd units under
+  `/etc/systemd/system`.
+- Add, remove, or change `i915.enable_dc=0` or `i915.enable_psr=0`
+  here. The iGPU fix owns those arguments.
+- Run `sudo ./scripts-shutdown-fix/install.sh` or
+  `uninstall.sh` on this machine unless the user asks.
+- Mark live-verification boxes in `TESTING.md` checked without a real
+  clean shutdown pass using the keyboard-LED check.
 
 ## Hardware and log facts
 
-- A bird's-eye log review found the persistent journal always stops
-  during unmounts, before `systemd-shutdown`, kernel `device_shutdown()`,
-  and ACPI S5. A missing `Reached target poweroff` line is not hang
-  proof.
-- Confirmed hangs: 2026-10-12, 2026-10-14, and 2026-12-28. The
-  2026-12-28 hang had `i915.enable_dc=0` live on kernel `7.3.11`.
-- Stop-job timeouts (`libpod-*.scope`, `mpris-proxy.service`) and
-  `/etc` unmount busy occur on clean and hung shutdowns. The Dec 28
-  hang had no stop-job timeout.
-- `systemd-pstore.service` archives `/sys/fs/pstore` records on boot
-  under `/var/lib/systemd/pstore` and is enabled on this host.
+- Machine: Acer Swift SF514-52T, board `Carlsberg_KL`, Insyde BIOS
+  V1.11, kernel `7.3.11-300.fc45` on Fedora Silverblue 45.
+- 2026-12-30 pstore archive proved the kernel completes shutdown:
+  `ACPI: PM: Preparing to enter system sleep state S5`, `kvm: exiting
+  hardware virtualization`, `reboot: Power down`. The hang happens
+  after the kernel, in ACPI/firmware S5, with fan/power still on.
+- TPM: Intel PTT/fTPM `MSFT0101:00`, driver `tpm_crb_acpi`, TPM 2.0,
+  `/sys/class/misc/hw_random/rng_current = tpm-rng-0` before this fix.
+  Intel fTPM/hwrng has documented intermittent suspend/shutdown hangs
+  (kernel Bugzilla 217890 class).
+- Linux root LUKS uses a passphrase only; `cryptsetup luksDump` shows no
+  TPM2 token enrolled. Disabling TPM would not affect LUKS unlock, but
+  this layer keeps TPM devices available for Omarchy features.
+- The physical shutdown oracle is the keyboard LED: after a complete
+  poweroff, pressing any non-power key must not light the keyboard LED.
+- 2026-12-30 live pass: capture + fix installed and rebooted; fix
+  verify passed 13/13 with `rng_current=none` and both TPM character
+  devices present; previous-boot journal recorded
+  `Unbound TPM device MSFT0101:00 from driver tpm_crb_acpi.` and the
+  shutdown completed cleanly. Keep repeating the shutdown test because
+  the hang was intermittent.
+- The invisible LUKS prompt during boot belongs to the capture layer's
+  old `plymouth.enable=0` karg; `scripts-shutdown-capture/` fixes that
+  with shutdown Plymouth masks and stock `rhgb`/`quiet` restoration.
 
 ## Install / uninstall / verify
 
-- `install.sh` plans missing capture kargs and staged `rhgb`/`quiet`
-  removals, then applies them in one bootloader transaction. Leaves
-  other kargs alone. Skips the bootloader mutation call when staged
-  kargs already match. Idempotent.
-- `uninstall.sh` plans capture removals and `rhgb`/`quiet` restores,
-  then applies them in one bootloader transaction. Skips the bootloader
-  mutation call when staged kargs already match. Idempotent. Does not
-  remove pstore records.
-- Ostree: `/ostree` exists and `rpm-ostree` is on PATH. Mutable
-  Fedora: `grubby --update-kernel=ALL`. Exit 1 if neither backend
-  exists. No Debian `/etc/default/grub` editor. Install/uninstall
-  exit 1 while `rpm-ostree status` reports `State: busy`, including
-  before a no-op rerun.
-- The grubby path edits all entries with `--update-kernel=ALL` but
-  reads/verifies `grubby --info=DEFAULT` only. On a multi-kernel
-  mutable host, inspect non-default entries manually.
-- Token match is space-padded whole-word, not a substring of another
-  value.
-- Install/uninstall re-exec via `distrobox-host-exec sudo`; verify
-  re-execs as the same user.
-- `verify.sh` passes only when live and readable staged kargs match
-  the capture set, `rhgb`/`quiet` are absent, runtime pstore and
-  lockup controls are active, and `systemd-pstore.service` is enabled.
-  A staged-only match or live-not-yet-rebooted is a fail (reboot
-  required). If the bootloader tool cannot be read as the current
-  user, staged checks are reported SKIP; run verify as root when staged
-  proof is needed. If `systemctl` is not available, the
-  `systemd-pstore.service` check is reported SKIP too.
-- `verify.sh` does not itself trigger a shutdown or panic.
+- `install.sh`: root-on-host with distrobox re-exec; resolves repo
+  payload from the script directory; copies helpers executable (0755)
+  and units (0644) with `install -D`; restores SELinux context with
+  `restorecon` when available; `systemctl daemon-reload`; enables and
+  restarts `sf514-shutdown-tpm-hwrng-off.service`; enables
+  `sf514-shutdown-tpm-unbind.service` without starting it. Idempotent.
+- `uninstall.sh`: root-on-host with distrobox re-exec; stops/disables
+  the hwrng-off unit; disables (never starts/stops) the unbind unit;
+  removes only this layer's files and helper directory; reloads
+  systemd; when current value is `none`, reads `rng_available` and
+  requests the first registered non-none source best-effort (for
+  example `tpm-rng-0`). Idempotent.
+- `verify.sh`: read-only, reexecs on host as the same user; checks
+  helper executables, unit files, unit enabled/active states, hwrng
+  source is `none`, TPM version 2 and both character devices exist,
+  unbind unit enabled, and previous-boot journal unbind marker (PASS
+  only after a poweroff test; SKIP before that). Exits 1 on any FAIL.
+- Helper scripts use the elementary-coder section order, function
+  headers, explicit else branches, and queued local I/O.
+- Units are prefixed `sf514-shutdown-`; helper directory is
+  `/var/lib/sf514-shutdown-fix/`; no unit or path collides with another
+  fix layer.
 
 ## Out of v1 unless the user asks
 
-- A shutdown hook or ESP marker.
-- Netconsole or serial-console setup.
-- Permanent boot-console verbosity after diagnosis is complete.
-- Automatic pstore log extraction tooling.
+- Disabling Intel PTT/TPM in BIOS (documented as alternative, not
+  applied).
+- ACPI DSDT/EC or pinctrl/GPIO shutdown experiments when both TPM
+  safeguards are active and the hang still recurs.
+- Converting pstore records or shutdown logs into automated analysis.

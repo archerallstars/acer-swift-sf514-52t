@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Stage shutdown-diagnostic kernel arguments for the Acer Swift
-# SF514-52T. Adds verbose-console, pstore shutdown dump, and lockup
-# panic arguments, and removes rhgb and quiet so shutdown messages
-# reach the screen. Leaves other fix kargs (including
-# i915.enable_dc=0) untouched. Applies all changes in one bootloader
-# transaction: one rpm-ostree kargs call on ostree or one grubby call
-# on a mutable Fedora root. Must run as root on the host.
+# Install the Acer Swift SF514-52T ACPI S5 shutdown-hang mitigation.
+#
+# Keeps the TPM usable during the session while removing the two TPM
+# paths associated with post-kernel ACPI S5 hangs:
+#   1. Disable the TPM hwrng source at boot (rng_current=none).
+#   2. Unbind the TPM platform driver at poweroff, before systemd
+#      enters the final ACPI S5 transition.
+#
+# Helper scripts are installed under /var/lib/sf514-shutdown-fix and
+# systemd units under /etc/systemd/system. /usr is never modified. Must
+# run as root on the host.
 
 set -euo pipefail
 
@@ -15,54 +19,27 @@ set -euo pipefail
 
 # --- Repo layout ---
 repository_shutdown_scripts_directory_name="scripts-shutdown-fix"
+repository_payload_directory_name="payload"
 
-# --- Kernel arguments added by this diagnostic layer ---
-# Verbose console: disable Plymouth, show systemd status, send
-# systemd logs to the console, and show every kernel message.
-# Pstore: always dump the kernel log on shutdown, activate the EFI
-# pstore backend (Fedora disables it by default), and panic on
-# hard or soft lockups so a kernel stall writes a pstore record.
-capture_kernel_arguments=(
-	"plymouth.enable=0"
-	"systemd.show_status=1"
-	"systemd.log_target=console"
-	"systemd.log_level=info"
-	"ignore_loglevel"
-	"printk.always_kmsg_dump=Y"
-	"efi_pstore.pstore_disable=N"
-	"nmi_watchdog=1,panic"
-	"softlockup_panic=1"
-)
+# --- Installed helper scripts ---
+installed_helper_directory="/var/lib/sf514-shutdown-fix"
+installed_hwrng_script_name="disable-tpm-hwrng.sh"
+installed_unbind_script_name="unbind-tpm-at-shutdown.sh"
+installed_hwrng_script_path="${installed_helper_directory}/${installed_hwrng_script_name}"
+installed_unbind_script_path="${installed_helper_directory}/${installed_unbind_script_name}"
 
-# --- Kernel arguments removed while the diagnostic is staged ---
-# These hide kernel and systemd shutdown text, so remove them and
-# restore them in uninstall.sh.
-console_suppression_kernel_arguments=(
-	"rhgb"
-	"quiet"
-)
-
-# --- Live vs staged kargs ---
-proc_cmdline_path="/proc/cmdline"
-ostree_root_directory="/ostree"
-
-# --- Bootloader backends (immutable ostree vs mutable Fedora) ---
-bootloader_backend_rpm_ostree_name="rpm-ostree"
-bootloader_backend_grubby_name="grubby"
-rpm_ostree_executable_name="rpm-ostree"
-grubby_executable_name="grubby"
-grubby_update_kernel_selector="ALL"
-rpm_ostree_status_busy_marker="State: busy"
+# --- Installed systemd units ---
+systemd_unit_directory="/etc/systemd/system"
+tpm_hwrng_unit_name="sf514-shutdown-tpm-hwrng-off.service"
+tpm_unbind_unit_name="sf514-shutdown-tpm-unbind.service"
+installed_hwrng_unit_path="${systemd_unit_directory}/${tpm_hwrng_unit_name}"
+installed_unbind_unit_path="${systemd_unit_directory}/${tpm_unbind_unit_name}"
 
 # --- Log prefix ---
-install_log_name="sf514-shutdown-install"
+install_log_name="sf514-shutdown-fix-install"
 
 # --- Filled at runtime ---
-bootloader_backend_name=""
-live_kernel_arguments_text=""
-staged_kernel_arguments_text=""
-pending_append_kernel_arguments=()
-pending_delete_kernel_arguments=()
+repository_payload_directory=""
 
 # =============================================================================
 # LOGGER
@@ -84,55 +61,73 @@ log_info() {
 # ENTRY POINT
 # =============================================================================
 
-# Detect ostree vs grubby, stage the capture kargs, and remove the
-# console suppression kargs in one bootloader transaction. Exits 0
-# on success, 1 on failure. A reboot is required before the live
-# kernel runs the capture setup.
+# Install helper scripts and systemd units, reload systemd, enable the
+# boot-time hwrng-off unit, and enable the poweroff-time TPM unbind
+# unit without starting it. Exits 0 on success, 1 on failure.
 main() {
 	path_reexec_on_host_if_container "$@"
 	path_require_root
-	host_detect_bootloader_backend
-	host_require_bootloader_idle
-	host_read_staged_kernel_arguments
-	host_read_live_kernel_arguments
-	host_plan_capture_kernel_argument_changes
-	host_kernel_arguments_apply_changes
-	host_read_staged_kernel_arguments
-	host_read_live_kernel_arguments
-	host_report_reboot_if_live_mismatch
-	log_info "Install complete. Shutdown capture kernel arguments are staged (${bootloader_backend_name})."
-	log_info "Reboot, run ./${repository_shutdown_scripts_directory_name}/verify.sh, then reproduce a shutdown."
-	log_info "On a hang, hold the power button, boot, then inspect: sudo find /var/lib/systemd/pstore -type f"
-	log_info "If systemd-pstore did not archive the record, also check: sudo ls -la /sys/fs/pstore"
+	path_resolve_payload_directory
+	host_verify_repository_files
+	host_enqueue_install_copies
+	file_io_queue_drain
+	host_enqueue_selinux_restore
+	file_io_queue_drain
+	host_reload_systemd_daemon
+	host_enable_hwrng_unit
+	host_enable_unbind_unit
+	log_info "Install complete. TPM hwrng-off unit is active; TPM devices remain available."
+	log_info "The TPM driver unbind unit is enabled for poweroff only."
+	log_info "Run ${repository_shutdown_scripts_directory_name}/verify.sh as your regular user, then test several shutdowns and check the keyboard LED stays off."
 }
 
 # =============================================================================
 # FILE I/O QUEUE
 # =============================================================================
 
-# Parallel arrays for pending local filesystem jobs. Kind read-text
-# loads the source path into file_io_last_read_text.
+# Parallel arrays for pending local filesystem jobs. Kinds are
+# copy-executable, copy-file, create-directory, and
+# restore-selinux-context. Copy operations use install(1) so the
+# destination receives the policy default SELinux type.
 file_io_job_source_paths=()
 file_io_job_destination_paths=()
 file_io_job_kinds=()
-file_io_last_read_text=""
 
 # Run one queued filesystem job.
-# read-text stores the file contents in file_io_last_read_text.
 # Inputs: source_path, destination_path, job_kind.
 file_io_queue_apply_one_job() {
 	local source_path="$1"
 	local destination_path="$2"
 	local job_kind="$3"
-	if [[ "${job_kind}" == "read-text" ]]; then
-		if [[ "${source_path}" != "${destination_path}" ]]; then
-			log_error "read-text source and destination must be the same path"
-			exit 1
-		elif [[ -r "${source_path}" ]]; then
-			file_io_last_read_text="$(<"${source_path}")"
+	local restorecon_executable_path
+	if [[ "${job_kind}" == "copy-executable" ]]; then
+		install -D -m 0755 "${source_path}" "${destination_path}"
+	elif [[ "${job_kind}" == "copy-file" ]]; then
+		install -D -m 0644 "${source_path}" "${destination_path}"
+	elif [[ "${job_kind}" == "create-directory" ]]; then
+		if [[ "${source_path}" == "${destination_path}" ]]; then
+			mkdir -p "${destination_path}"
 		else
-			log_error "Cannot read ${source_path}"
+			log_error "create-directory source and destination must be the same path"
 			exit 1
+		fi
+	elif [[ "${job_kind}" == "restore-selinux-context" ]]; then
+		if [[ "${source_path}" != "${destination_path}" ]]; then
+			log_error "restore-selinux-context source and destination must be the same path"
+			exit 1
+		else
+			if command -v restorecon >/dev/null 2>&1; then
+				restorecon_executable_path="$(command -v restorecon)"
+			elif [[ -x /usr/sbin/restorecon ]]; then
+				restorecon_executable_path="/usr/sbin/restorecon"
+			else
+				restorecon_executable_path=""
+			fi
+			if [[ -n "${restorecon_executable_path}" ]]; then
+				"${restorecon_executable_path}" -FR "${destination_path}"
+			else
+				log_info "restorecon not installed; skip SELinux relabel of ${destination_path}"
+			fi
 		fi
 	else
 		log_error "Unknown file I/O job kind ${job_kind}"
@@ -140,9 +135,12 @@ file_io_queue_apply_one_job() {
 	fi
 }
 
-# Apply every queued job in order, then clear the arrays.
+# Run every queued job in parallel and wait. Exits 1 if any job fails.
 file_io_queue_drain() {
 	local job_index
+	local background_process_ids=()
+	local background_process_id
+	local drain_failed=0
 	if [[ "${#file_io_job_kinds[@]}" -eq 0 ]]; then
 		return 0  # nothing queued
 	else
@@ -150,16 +148,29 @@ file_io_queue_drain() {
 			file_io_queue_apply_one_job \
 				"${file_io_job_source_paths[job_index]}" \
 				"${file_io_job_destination_paths[job_index]}" \
-				"${file_io_job_kinds[job_index]}"
+				"${file_io_job_kinds[job_index]}" &
+			background_process_ids+=("$!")
+		done
+		for background_process_id in "${background_process_ids[@]}"; do
+			if wait "${background_process_id}"; then
+				:
+			else
+				drain_failed=1
+			fi
 		done
 		file_io_job_source_paths=()
 		file_io_job_destination_paths=()
 		file_io_job_kinds=()
-		return 0  # queue emptied
+		if [[ "${drain_failed}" -ne 0 ]]; then
+			log_error "One or more filesystem jobs failed"
+			exit 1
+		else
+			return 0  # every queued job succeeded
+		fi
 	fi
 }
 
-# Append one filesystem job.
+# Append one filesystem job to the queue.
 # Inputs: source_path, destination_path, job_kind.
 file_io_queue_enqueue() {
 	local source_path="$1"
@@ -171,246 +182,98 @@ file_io_queue_enqueue() {
 }
 
 # =============================================================================
-# KERNEL ARGUMENT TOKENS
+# HOST HELPERS
 # =============================================================================
 
-# Return 0 when kernel_argument_text contains kernel_argument_token
-# as a whole space-separated word.
-# Inputs: kernel_argument_text, kernel_argument_token.
-karg_text_contains_token() {
-	local kernel_argument_text="$1"
-	local kernel_argument_token="$2"
-	local padded_kernel_argument_text=" ${kernel_argument_text} "
-	if [[ "${padded_kernel_argument_text}" == *" ${kernel_argument_token} "* ]]; then
-		return 0  # token is present as a whole word
-	else
-		return 1  # token is absent
-	fi
+# Queue copies of the helper scripts and systemd units.
+host_enqueue_install_copies() {
+	file_io_queue_enqueue \
+		"${repository_payload_directory}/${installed_hwrng_script_name}" \
+		"${installed_hwrng_script_path}" \
+		"copy-executable"
+	file_io_queue_enqueue \
+		"${repository_payload_directory}/${installed_unbind_script_name}" \
+		"${installed_unbind_script_path}" \
+		"copy-executable"
+	file_io_queue_enqueue \
+		"${repository_payload_directory}/${tpm_hwrng_unit_name}" \
+		"${installed_hwrng_unit_path}" \
+		"copy-file"
+	file_io_queue_enqueue \
+		"${repository_payload_directory}/${tpm_unbind_unit_name}" \
+		"${installed_unbind_unit_path}" \
+		"copy-file"
 }
 
-# =============================================================================
-# BOOTLOADER (rpm-ostree or grubby)
-# =============================================================================
-
-# Choose rpm-ostree when /ostree exists and the tool is installed,
-# otherwise grubby. Exits 1 when neither backend is available.
-# Sets bootloader_backend_name.
-host_detect_bootloader_backend() {
-	if [[ -d "${ostree_root_directory}" ]] && command -v "${rpm_ostree_executable_name}" >/dev/null 2>&1; then
-		bootloader_backend_name="${bootloader_backend_rpm_ostree_name}"
-		log_info "Bootloader backend: ${bootloader_backend_name} (immutable ostree)."
-		return 0  # ostree host
-	else
-		if command -v "${grubby_executable_name}" >/dev/null 2>&1; then
-			bootloader_backend_name="${bootloader_backend_grubby_name}"
-			log_info "Bootloader backend: ${bootloader_backend_name} (mutable Fedora)."
-			return 0  # grubby host
-		else
-			log_error "Need ${rpm_ostree_executable_name} on ostree or ${grubby_executable_name} on a mutable Fedora root."
-			exit 1
-		fi
-	fi
+# Queue SELinux context restoration for the helper directory and units.
+host_enqueue_selinux_restore() {
+	file_io_queue_enqueue \
+		"${installed_helper_directory}" \
+		"${installed_helper_directory}" \
+		"restore-selinux-context"
+	file_io_queue_enqueue \
+		"${installed_hwrng_unit_path}" \
+		"${installed_hwrng_unit_path}" \
+		"restore-selinux-context"
+	file_io_queue_enqueue \
+		"${installed_unbind_unit_path}" \
+		"${installed_unbind_unit_path}" \
+		"restore-selinux-context"
 }
 
-# Apply pending_append_kernel_arguments and
-# pending_delete_kernel_arguments in one bootloader operation. One
-# rpm-ostree kargs call creates one deployment transaction. No-op
-# when both change sets are empty.
-host_kernel_arguments_apply_changes() {
-	local kernel_argument_token
-	local rpm_ostree_kargs_options=()
-	local grubby_update_options=()
-	local append_arguments_text=""
-	local delete_arguments_text=""
-	if [[ "${#pending_append_kernel_arguments[@]}" -eq 0 && "${#pending_delete_kernel_arguments[@]}" -eq 0 ]]; then
-		log_info "Staged kernel arguments already match. No bootloader transaction needed."
-		return 0  # nothing to change
+# Reload systemd manager configuration.
+host_reload_systemd_daemon() {
+	if systemctl daemon-reload; then
+		log_info "Reloaded systemd daemon"
 	else
-		if [[ "${bootloader_backend_name}" == "${bootloader_backend_rpm_ostree_name}" ]]; then
-			for kernel_argument_token in "${pending_append_kernel_arguments[@]}"; do
-				rpm_ostree_kargs_options+=("--append-if-missing=${kernel_argument_token}")
-			done
-			for kernel_argument_token in "${pending_delete_kernel_arguments[@]}"; do
-				rpm_ostree_kargs_options+=("--delete-if-present=${kernel_argument_token}")
-			done
-			log_info "Applying kernel argument changes in one rpm-ostree kargs transaction."
-			"${rpm_ostree_executable_name}" kargs "${rpm_ostree_kargs_options[@]}"
-			return 0  # rpm-ostree transaction finished
-		else
-			for kernel_argument_token in "${pending_append_kernel_arguments[@]}"; do
-				if [[ -z "${append_arguments_text}" ]]; then
-					append_arguments_text="${kernel_argument_token}"
-				else
-					append_arguments_text="${append_arguments_text} ${kernel_argument_token}"
-				fi
-			done
-			for kernel_argument_token in "${pending_delete_kernel_arguments[@]}"; do
-				if [[ -z "${delete_arguments_text}" ]]; then
-					delete_arguments_text="${kernel_argument_token}"
-				else
-					delete_arguments_text="${delete_arguments_text} ${kernel_argument_token}"
-				fi
-			done
-			grubby_update_options=("--update-kernel=${grubby_update_kernel_selector}")
-			if [[ -n "${append_arguments_text}" ]]; then
-				grubby_update_options+=("--args=${append_arguments_text}")
-			else
-				:
-			fi
-			if [[ -n "${delete_arguments_text}" ]]; then
-				grubby_update_options+=("--remove-args=${delete_arguments_text}")
-			else
-				:
-			fi
-			log_info "Applying kernel argument changes in one grubby update."
-			"${grubby_executable_name}" "${grubby_update_options[@]}"
-			return 0  # grubby update finished
-		fi
-	fi
-}
-
-# Read DEFAULT kernel args from grubby --info. Sets
-# staged_kernel_arguments_text from the first args= or options= line.
-host_read_grubby_default_arguments() {
-	local grubby_info_text
-	local info_line
-	local parsed_arguments=""
-	if grubby_info_text="$("${grubby_executable_name}" --info=DEFAULT)"; then
-		:
-	else
-		log_error "${grubby_executable_name} --info=DEFAULT failed."
+		log_error "systemctl daemon-reload failed"
 		exit 1
 	fi
-	while IFS= read -r info_line; do
-		if [[ "${info_line}" == args=* ]]; then
-			if [[ -z "${parsed_arguments}" ]]; then
-				parsed_arguments="${info_line#args=}"
-			else
-				:
-			fi
-		elif [[ "${info_line}" == options=* ]]; then
-			if [[ -z "${parsed_arguments}" ]]; then
-				parsed_arguments="${info_line#options=}"
-			else
-				:
-			fi
-		else
-			:
-		fi
-	done <<< "${grubby_info_text}"
-	parsed_arguments="${parsed_arguments#\"}"
-	parsed_arguments="${parsed_arguments%\"}"
-	staged_kernel_arguments_text="${parsed_arguments}"
 }
 
-# Load /proc/cmdline into live_kernel_arguments_text through the
-# file I/O queue.
-host_read_live_kernel_arguments() {
-	file_io_queue_enqueue \
-		"${proc_cmdline_path}" \
-		"${proc_cmdline_path}" \
-		"read-text"
-	file_io_queue_drain
-	live_kernel_arguments_text="${file_io_last_read_text}"
-}
-
-# Load staged (next-boot) kernel arguments into
-# staged_kernel_arguments_text from rpm-ostree or grubby.
-host_read_staged_kernel_arguments() {
-	if [[ "${bootloader_backend_name}" == "${bootloader_backend_rpm_ostree_name}" ]]; then
-		staged_kernel_arguments_text="$("${rpm_ostree_executable_name}" kargs)"
-		return 0  # rpm-ostree kargs listed
+# Enable and restart the boot-time TPM hwrng-off unit so the current
+# boot also has the TPM hwrng source disabled.
+host_enable_hwrng_unit() {
+	if systemctl enable "${tpm_hwrng_unit_name}"; then
+		log_info "Enabled ${tpm_hwrng_unit_name}"
 	else
-		host_read_grubby_default_arguments
-		return 0  # grubby DEFAULT parsed
+		log_error "Failed to enable ${tpm_hwrng_unit_name}"
+		exit 1
+	fi
+	if systemctl restart "${tpm_hwrng_unit_name}"; then
+		log_info "Started ${tpm_hwrng_unit_name}"
+	else
+		log_error "Failed to start ${tpm_hwrng_unit_name}"
+		exit 1
 	fi
 }
 
-# Refuse to proceed while rpm-ostreed reports a busy transaction.
-# Runs before staged-karg planning, so even a no-op rerun exits 1.
-# Grubby has no daemon transaction state.
-host_require_bootloader_idle() {
-	local rpm_ostree_status_text
-	if [[ "${bootloader_backend_name}" == "${bootloader_backend_rpm_ostree_name}" ]]; then
-		if rpm_ostree_status_text="$("${rpm_ostree_executable_name}" status 2>/dev/null)"; then
-			if [[ "${rpm_ostree_status_text}" == *"${rpm_ostree_status_busy_marker}"* ]]; then
-				log_error "${rpm_ostree_executable_name} is busy (${rpm_ostree_status_busy_marker}). Wait for the active transaction to finish, then retry."
-				exit 1
-			else
-				return 0  # rpm-ostree is idle
-			fi
+# Enable the poweroff-time TPM unbind unit. Never start it manually:
+# starting it now would unbind the TPM during the running session.
+host_enable_unbind_unit() {
+	if systemctl enable "${tpm_unbind_unit_name}"; then
+		log_info "Enabled ${tpm_unbind_unit_name} (poweroff target only)"
+	else
+		log_error "Failed to enable ${tpm_unbind_unit_name}"
+		exit 1
+	fi
+}
+
+# Verify that all repository payload files are present.
+host_verify_repository_files() {
+	local payload_path
+	for payload_path in \
+		"${repository_payload_directory}/${installed_hwrng_script_name}" \
+		"${repository_payload_directory}/${installed_unbind_script_name}" \
+		"${repository_payload_directory}/${tpm_hwrng_unit_name}" \
+		"${repository_payload_directory}/${tpm_unbind_unit_name}"; do
+		if [[ -f "${payload_path}" ]]; then
+			:
 		else
-			log_error "${rpm_ostree_executable_name} status failed."
+			log_error "Missing repository payload file: ${payload_path}"
 			exit 1
 		fi
-	else
-		return 0  # grubby backend has no daemon transaction
-	fi
-}
-
-# =============================================================================
-# CAPTURE ACTIONS
-# =============================================================================
-
-# Build the pending append and delete lists for the capture setup.
-# Uses staged_kernel_arguments_text and logs the planned changes
-# without touching the bootloader.
-host_plan_capture_kernel_argument_changes() {
-	pending_append_kernel_arguments=()
-	pending_delete_kernel_arguments=()
-	local kernel_argument_token
-	for kernel_argument_token in "${capture_kernel_arguments[@]}"; do
-		if karg_text_contains_token \
-			"${staged_kernel_arguments_text}" \
-			"${kernel_argument_token}"; then
-			log_info "Capture kernel argument already staged: ${kernel_argument_token}."
-		else
-			log_info "Will add capture kernel argument: ${kernel_argument_token}."
-			pending_append_kernel_arguments+=("${kernel_argument_token}")
-		fi
 	done
-	for kernel_argument_token in "${console_suppression_kernel_arguments[@]}"; do
-		if karg_text_contains_token \
-			"${staged_kernel_arguments_text}" \
-			"${kernel_argument_token}"; then
-			log_info "Will remove console suppression kernel argument: ${kernel_argument_token}."
-			pending_delete_kernel_arguments+=("${kernel_argument_token}")
-		else
-			log_info "Console suppression kernel argument already absent: ${kernel_argument_token}."
-		fi
-	done
-}
-
-# Tell the user to reboot when live cmdline does not yet have every
-# capture argument and omit every console suppression argument.
-host_report_reboot_if_live_mismatch() {
-	local live_arguments_match=1
-	local kernel_argument_token
-	for kernel_argument_token in "${capture_kernel_arguments[@]}"; do
-		if karg_text_contains_token \
-			"${live_kernel_arguments_text}" \
-			"${kernel_argument_token}"; then
-			:
-		else
-			live_arguments_match=0
-		fi
-	done
-	for kernel_argument_token in "${console_suppression_kernel_arguments[@]}"; do
-		if karg_text_contains_token \
-			"${live_kernel_arguments_text}" \
-			"${kernel_argument_token}"; then
-			live_arguments_match=0
-		else
-			:
-		fi
-	done
-	if [[ "${live_arguments_match}" -eq 1 ]]; then
-		log_info "Live kernel arguments already match. No reboot needed for this diagnostic setup."
-		return 0  # live already applied
-	else
-		log_info "Reboot required before all capture kernel arguments are live and console suppression arguments are gone."
-		return 0  # staged changed; reboot still needed
-	fi
 }
 
 # =============================================================================
@@ -441,6 +304,19 @@ path_require_root() {
 		return 0  # running as root
 	else
 		log_error "Run as root: sudo ${BASH_SOURCE[0]}"
+		exit 1
+	fi
+}
+
+# Resolve the payload directory from this script's directory.
+path_resolve_payload_directory() {
+	local script_directory
+	script_directory="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+	repository_payload_directory="${script_directory}/${repository_payload_directory_name}"
+	if [[ -d "${repository_payload_directory}" ]]; then
+		return 0  # payload directory resolved
+	else
+		log_error "Cannot find payload directory ${repository_payload_directory}"
 		exit 1
 	fi
 }
